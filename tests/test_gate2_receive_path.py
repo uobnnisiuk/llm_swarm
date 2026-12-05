@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import tempfile
@@ -16,6 +17,7 @@ import yaml
 from orchestrator.cloud_review_client import (
     CloudReviewClient,
     GitHubCLITransport,
+    PublishedBranchInfo,
     ReviewFormatError,
     load_reviewer_allowlist,
     parse_structured_review_yaml,
@@ -200,6 +202,57 @@ class _FakeGHCLI:
         )
 
 
+class _ReceivePathGitHubCLITransport(GitHubCLITransport):
+    """GitHubCLITransport with a deterministic fake publish_candidate_branch for receive-path tests."""
+
+    def __init__(self, isolated_repo: str) -> None:
+        super().__init__(isolated_repo)
+        self.published_branches: list[dict[str, Any]] = []
+
+    def publish_candidate_branch(
+        self,
+        *,
+        run_id: str,
+        task_id: str,
+        candidate: CandidateRecord,
+        head_branch: str,
+        base_branch: str,
+        snapshot_tar: Path | None = None,
+        patch_text: str | None = None,
+        is_update: bool = False,
+    ) -> PublishedBranchInfo:
+        patch_sha = candidate.patch_sha256.lower()
+        base_sha = hashlib.sha256(
+            f"fake-base:{run_id}:{task_id}:{base_branch}".encode("utf-8")
+        ).hexdigest()[:40]
+        head_sha = hashlib.sha256(
+            f"fake-head:{run_id}:{candidate.candidate_id}:{head_branch}:{patch_sha}".encode(
+                "utf-8"
+            )
+        ).hexdigest()[:40]
+        info = PublishedBranchInfo(
+            head_branch=head_branch,
+            base_branch=base_branch,
+            base_commit_sha=base_sha,
+            head_commit_sha=head_sha,
+            pr_diff_sha256=patch_sha,
+            sent_patch_sha256=patch_sha,
+            is_update=is_update,
+        )
+        self.published_branches.append(
+            {
+                "run_id": run_id,
+                "task_id": task_id,
+                "candidate_id": candidate.candidate_id,
+                "head_branch": head_branch,
+                "base_branch": base_branch,
+                "is_update": is_update,
+                "info": info,
+            }
+        )
+        return info
+
+
 class TestGate2ReceivePath(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -250,7 +303,7 @@ class TestGate2ReceivePath(unittest.TestCase):
         on_list_comments: Callable[[_FakeGHCLI, str, CandidateRecord], None] | None = None,
     ) -> tuple[RunRecord, _FakeGHCLI, list[float]]:
         self._enqueue_g2_run(run_id)
-        transport = GitHubCLITransport("example-org/isolated-review")
+        transport = _ReceivePathGitHubCLITransport("example-org/isolated-review")
 
         def _handle_list_comments(gh: _FakeGHCLI, pr_id: str) -> None:
             if on_list_comments is None or not gh.has_review_request():

@@ -7,14 +7,18 @@ No paid API keys assumed; GitHub PR/comment async bus is the default transport.
 from __future__ import annotations
 
 import abc
+import hashlib
 import json
+import os
 import re
 import subprocess
+import tarfile
+import tempfile
 import unicodedata
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import yaml
 
@@ -24,10 +28,16 @@ from orchestrator.idempotency import (
     FatalExternalError,
     IdempotentOpExecutor,
     TransientExternalError,
+    compute_idem_key,
     embed_idem_marker,
     extract_idem_marker,
 )
-from orchestrator.models import CandidateRecord, CloudReviewRecord, Gate2Decision
+from orchestrator.models import (
+    CandidateRecord,
+    CloudReviewRecord,
+    ExternalOpStatus,
+    Gate2Decision,
+)
 
 YAML_FENCE_RE = re.compile(r"```ya?ml\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 STRICT_FIELD_FORBIDDEN_RE = re.compile(r"[\s\x00-\x1f\x7f-\x9f]")
@@ -280,8 +290,85 @@ def parse_structured_review_yaml(comment_body: str) -> ParsedCloudReview:
     )
 
 
+@dataclass(frozen=True)
+class PublishedBranchInfo:
+    head_branch: str
+    base_branch: str
+    base_commit_sha: str
+    head_commit_sha: str
+    pr_diff_sha256: str
+    sent_patch_sha256: str
+    is_update: bool = False
+
+
+def format_branch_lineage_remote_id(info: PublishedBranchInfo) -> str:
+    """Encode commit and patch SHA lineage into external_ops.remote_id for audit cross-checking."""
+    return (
+        f"{info.head_commit_sha}"
+        f"|base={info.base_commit_sha}"
+        f"|pr_diff_sha256={info.pr_diff_sha256}"
+        f"|sent_patch_sha256={info.sent_patch_sha256}"
+    )
+
+
+def parse_branch_lineage_remote_id(remote_id: str) -> dict[str, str]:
+    """Parse lineage metadata encoded by format_branch_lineage_remote_id."""
+    parts = (remote_id or "").split("|")
+    parsed: dict[str, str] = {}
+    if parts and parts[0]:
+        parsed["head_commit_sha"] = parts[0]
+    for part in parts[1:]:
+        if "=" in part:
+            k, v = part.split("=", 1)
+            parsed[k.strip()] = v.strip()
+    return parsed
+
+
 class CloudReviewTransport(abc.ABC):
     """Transport abstraction for isolated Private GitHub PR communication."""
+
+    def publish_candidate_branch(
+        self,
+        *,
+        run_id: str,
+        task_id: str,
+        candidate: CandidateRecord,
+        head_branch: str,
+        base_branch: str,
+        snapshot_tar: Path | None = None,
+        patch_text: str | None = None,
+        is_update: bool = False,
+    ) -> PublishedBranchInfo:
+        """Create/update base and head branches for a candidate commit and return lineage info."""
+        sent_sha = candidate.patch_sha256.lower()
+        pr_diff_sha = (
+            hashlib.sha256(patch_text.encode("utf-8")).hexdigest()
+            if patch_text is not None
+            else sent_sha
+        )
+        base_sha = hashlib.sha256(f"base:{run_id}:{task_id}".encode("utf-8")).hexdigest()[:40]
+        head_sha = hashlib.sha256(
+            f"head:{run_id}:{candidate.candidate_id}:{sent_sha}".encode("utf-8")
+        ).hexdigest()[:40]
+        return PublishedBranchInfo(
+            head_branch=head_branch,
+            base_branch=base_branch,
+            base_commit_sha=base_sha,
+            head_commit_sha=head_sha,
+            pr_diff_sha256=pr_diff_sha,
+            sent_patch_sha256=sent_sha,
+            is_update=is_update,
+        )
+
+    def update_pr(
+        self, pr_id: str, *, title: str | None = None, body: str | None = None
+    ) -> None:
+        """Update an existing PR's metadata without creating a new PR."""
+        return None
+
+    def get_pr_head_sha(self, pr_id: str) -> str | None:
+        """Return the current head commit SHA of the PR if available."""
+        return None
 
     @abc.abstractmethod
     def find_pr_by_idem_key(self, idem_key: str) -> str | None:
@@ -307,14 +394,24 @@ class CloudReviewTransport(abc.ABC):
 class GitHubCLITransport(CloudReviewTransport):
     """Production async transport using `gh` CLI against an isolated Private repository."""
 
-    def __init__(self, isolated_repo: str) -> None:
+    def __init__(
+        self,
+        isolated_repo: str,
+        *,
+        remote_url: str | None = None,
+        command_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    ) -> None:
         if not isolated_repo:
             raise ValueError("isolated_repo must be configured for GitHubCLITransport")
         assert_not_production_repo(isolated_repo)
+        resolved_remote = remote_url or f"https://github.com/{isolated_repo}.git"
+        assert_not_production_repo(resolved_remote)
         self.isolated_repo = isolated_repo
+        self.remote_url = resolved_remote
+        self._run_cmd = command_runner or subprocess.run
 
     def _gh(self, *args: str) -> str:
-        res = subprocess.run(
+        res = self._run_cmd(
             ["gh", *args, "-R", self.isolated_repo],
             capture_output=True,
             text=True,
@@ -326,6 +423,173 @@ class GitHubCLITransport(CloudReviewTransport):
                 raise FatalExternalError(f"gh auth/permission error: {err}")
             raise TransientExternalError(f"gh command failed ({res.returncode}): {err}")
         return res.stdout
+
+    def _git(
+        self,
+        cwd: Path,
+        *args: str,
+        input_text: str | None = None,
+        env: dict[str, str] | None = None,
+    ) -> str:
+        res = self._run_cmd(
+            ["git", "-C", str(cwd), *args],
+            capture_output=True,
+            text=True,
+            check=False,
+            input=input_text,
+            env=env,
+        )
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or "").strip()
+            low = err.lower()
+            if (
+                "authentication" in low
+                or "permission denied" in low
+                or "401" in low
+                or "403" in low
+            ):
+                raise FatalExternalError(f"git auth/permission error: {err}")
+            raise TransientExternalError(f"git command failed ({res.returncode}): {err}")
+        return res.stdout
+
+    def publish_candidate_branch(
+        self,
+        *,
+        run_id: str,
+        task_id: str,
+        candidate: CandidateRecord,
+        head_branch: str,
+        base_branch: str,
+        snapshot_tar: Path | None = None,
+        patch_text: str | None = None,
+        is_update: bool = False,
+    ) -> PublishedBranchInfo:
+        """Build deterministic base & candidate commits, verify patch SHA, and push to isolated repo."""
+        assert_not_production_repo(self.isolated_repo)
+        assert_not_production_repo(self.remote_url)
+        if snapshot_tar is None or not Path(snapshot_tar).is_file():
+            raise FatalExternalError(
+                f"snapshot_tar is required to publish candidate branch on GitHubCLITransport: {snapshot_tar!r}"
+            )
+
+        sent_patch_sha256 = candidate.patch_sha256.lower()
+        effective_patch = patch_text or ""
+
+        with tempfile.TemporaryDirectory(prefix="swarm_pr_stage_") as tmpdir:
+            stage = Path(tmpdir) / "repo"
+            stage.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(snapshot_tar, "r:*") as tf:
+                for member in tf.getmembers():
+                    member_path = Path(member.name)
+                    if member_path.is_absolute() or ".." in member_path.parts:
+                        raise FatalExternalError(f"Unsafe tar member path: {member.name!r}")
+                tf.extractall(path=stage, filter="data")
+
+            if (stage / ".git").exists():
+                raise FatalExternalError("Snapshot tarball unexpectedly contained .git directory")
+
+            base_env = dict(os.environ)
+            base_env["GIT_AUTHOR_NAME"] = "swarm-snapshot"
+            base_env["GIT_AUTHOR_EMAIL"] = "swarm-snapshot@localhost"
+            base_env["GIT_COMMITTER_NAME"] = "swarm-snapshot"
+            base_env["GIT_COMMITTER_EMAIL"] = "swarm-snapshot@localhost"
+            base_env["GIT_AUTHOR_DATE"] = "2026-01-01T00:00:00Z"
+            base_env["GIT_COMMITTER_DATE"] = "2026-01-01T00:00:00Z"
+
+            self._git(stage, "init", "-b", base_branch)
+            self._git(stage, "config", "user.name", "swarm-snapshot")
+            self._git(stage, "config", "user.email", "swarm-snapshot@localhost")
+            self._git(stage, "add", "-A")
+            self._git(
+                stage,
+                "commit",
+                "-m",
+                f"chore: isolated task base snapshot ({task_id})",
+                env=base_env,
+            )
+            base_commit_sha = self._git(stage, "rev-parse", "HEAD").strip()
+
+            self._git(stage, "checkout", "-b", head_branch)
+            if effective_patch:
+                self._git(
+                    stage,
+                    "apply",
+                    "--whitespace=nowarn",
+                    "-",
+                    input_text=effective_patch,
+                )
+                self._git(stage, "add", "-A")
+                self._git(
+                    stage,
+                    "commit",
+                    "-m",
+                    f"swarm({run_id}): {candidate.candidate_id} patch {sent_patch_sha256[:12]}",
+                )
+            else:
+                self._git(
+                    stage,
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    f"swarm({run_id}): {candidate.candidate_id} empty patch",
+                )
+            head_commit_sha = self._git(stage, "rev-parse", "HEAD").strip()
+
+            pr_diff_text = self._git(stage, "diff", base_commit_sha, head_commit_sha)
+            pr_diff_sha256 = hashlib.sha256(pr_diff_text.encode("utf-8")).hexdigest()
+            if pr_diff_sha256 != sent_patch_sha256:
+                raise FatalExternalError(
+                    f"PR diff SHA-256 ({pr_diff_sha256}) does not match "
+                    f"candidate patch SHA-256 ({sent_patch_sha256})"
+                )
+
+            push_prefix = (
+                ["-c", "credential.helper=!gh auth git-credential"]
+                if self.remote_url.startswith(("http://", "https://"))
+                else []
+            )
+            self._git(
+                stage,
+                *push_prefix,
+                "push",
+                self.remote_url,
+                f"refs/heads/{base_branch}:refs/heads/{base_branch}",
+            )
+            self._git(
+                stage,
+                *push_prefix,
+                "push",
+                "--force",
+                self.remote_url,
+                f"refs/heads/{head_branch}:refs/heads/{head_branch}",
+            )
+
+        return PublishedBranchInfo(
+            head_branch=head_branch,
+            base_branch=base_branch,
+            base_commit_sha=base_commit_sha,
+            head_commit_sha=head_commit_sha,
+            pr_diff_sha256=pr_diff_sha256,
+            sent_patch_sha256=sent_patch_sha256,
+            is_update=is_update,
+        )
+
+    def update_pr(
+        self, pr_id: str, *, title: str | None = None, body: str | None = None
+    ) -> None:
+        args = ["pr", "edit", str(pr_id)]
+        if title is not None:
+            args.extend(["--title", title])
+        if body is not None:
+            args.extend(["--body", body])
+        if len(args) > 3:
+            self._gh(*args)
+
+    def get_pr_head_sha(self, pr_id: str) -> str | None:
+        out = self._gh("pr", "view", str(pr_id), "--json", "headRefOid")
+        data = json.loads(out)
+        oid = data.get("headRefOid")
+        return str(oid) if oid else None
 
     def find_pr_by_idem_key(self, idem_key: str) -> str | None:
         out = self._gh("pr", "list", "--state", "all", "--json", "number,body", "--limit", "100")
@@ -388,11 +652,67 @@ class InMemoryMockTransport(CloudReviewTransport):
 
     def __init__(self) -> None:
         self.prs: dict[str, dict[str, Any]] = {}
+        self.branches: dict[str, dict[str, Any]] = {}
         self.comments: dict[str, list[RemoteComment]] = {}
         self._pr_seq = 0
         self._comment_seq = 0
         self.fail_after_create_pr_once = False
         self.fail_after_post_comment_once = False
+
+    def publish_candidate_branch(
+        self,
+        *,
+        run_id: str,
+        task_id: str,
+        candidate: CandidateRecord,
+        head_branch: str,
+        base_branch: str,
+        snapshot_tar: Path | None = None,
+        patch_text: str | None = None,
+        is_update: bool = False,
+    ) -> PublishedBranchInfo:
+        info = super().publish_candidate_branch(
+            run_id=run_id,
+            task_id=task_id,
+            candidate=candidate,
+            head_branch=head_branch,
+            base_branch=base_branch,
+            snapshot_tar=snapshot_tar,
+            patch_text=patch_text,
+            is_update=is_update,
+        )
+        self.branches[base_branch] = {"commit_sha": info.base_commit_sha}
+        self.branches[head_branch] = {
+            "commit_sha": info.head_commit_sha,
+            "base_commit_sha": info.base_commit_sha,
+            "pr_diff_sha256": info.pr_diff_sha256,
+            "candidate_id": candidate.candidate_id,
+        }
+        for pr in self.prs.values():
+            if pr.get("head") == head_branch:
+                pr["head_commit_sha"] = info.head_commit_sha
+                pr["base_commit_sha"] = info.base_commit_sha
+                pr["pr_diff_sha256"] = info.pr_diff_sha256
+        return info
+
+    def update_pr(
+        self, pr_id: str, *, title: str | None = None, body: str | None = None
+    ) -> None:
+        pr = self.prs.get(pr_id)
+        if pr is None:
+            return
+        if title is not None:
+            pr["title"] = title
+        if body is not None:
+            pr["body"] = body
+        pr["update_count"] = int(pr.get("update_count", 0)) + 1
+
+    def get_pr_head_sha(self, pr_id: str) -> str | None:
+        pr = self.prs.get(pr_id)
+        if pr is None:
+            return None
+        val = pr.get("head_commit_sha")
+        return str(val) if val else None
 
     def find_pr_by_idem_key(self, idem_key: str) -> str | None:
         for pr_id, pr in self.prs.items():
@@ -405,12 +725,17 @@ class InMemoryMockTransport(CloudReviewTransport):
     ) -> str:
         self._pr_seq += 1
         pr_id = str(self._pr_seq)
+        head_info = self.branches.get(head_branch, {})
         self.prs[pr_id] = {
             "title": title,
             "body": body,
             "head": head_branch,
             "base": base_branch,
             "labels": list(labels),
+            "head_commit_sha": head_info.get("commit_sha"),
+            "base_commit_sha": head_info.get("base_commit_sha"),
+            "pr_diff_sha256": head_info.get("pr_diff_sha256"),
+            "update_count": 0,
         }
         self.comments.setdefault(pr_id, [])
         if self.fail_after_create_pr_once:
@@ -475,6 +800,7 @@ class CloudReviewClient:
         self.ledger_repo_dir = Path(ledger_repo_dir)
         self.review_label = review_label
         self.idem = IdempotentOpExecutor(db)
+        self._published_branches: dict[tuple[str, str], PublishedBranchInfo] = {}
         if reviewer_allowlist is not None:
             self.reviewer_allowlist: dict[str, str] = dict(reviewer_allowlist)
         elif reviewer_allowlist_path is not None:
@@ -487,6 +813,128 @@ class CloudReviewClient:
     def is_authorized_reviewer(self, author: str) -> bool:
         return author in self.reviewer_allowlist
 
+    def get_published_branch_info(
+        self, run_id: str, candidate_id: str
+    ) -> PublishedBranchInfo | None:
+        cached = self._published_branches.get((run_id, candidate_id))
+        if cached is not None:
+            return cached
+        rows = self.db._conn.execute(
+            """
+            SELECT target_ref, remote_id
+            FROM external_ops
+            WHERE run_id = ? AND logical_op_type = 'SYNC_PR_HEAD' AND status = 'COMMITTED'
+            ORDER BY created_at DESC
+            """,
+            (run_id,),
+        ).fetchall()
+        for row in rows:
+            target_ref = str(row["target_ref"])
+            remote_id = str(row["remote_id"] or "")
+            parts = target_ref.split(":", 2)
+            if len(parts) == 3 and parts[1] == candidate_id:
+                parsed = parse_branch_lineage_remote_id(remote_id)
+                if parsed.get("head_commit_sha") and parsed.get("pr_diff_sha256"):
+                    info = PublishedBranchInfo(
+                        head_branch=parts[0],
+                        base_branch=f"swarm/base/{run_id}",
+                        base_commit_sha=parsed.get("base", ""),
+                        head_commit_sha=parsed["head_commit_sha"],
+                        pr_diff_sha256=parsed["pr_diff_sha256"],
+                        sent_patch_sha256=parsed.get("sent_patch_sha256", parts[2]),
+                    )
+                    self._published_branches[(run_id, candidate_id)] = info
+                    return info
+        return None
+
+    def sync_candidate_branch(
+        self,
+        *,
+        run_id: str,
+        task_id: str,
+        candidate: CandidateRecord,
+        head_branch: str,
+        base_branch: str,
+        snapshot_tar: Path | None = None,
+        patch_text: str | None = None,
+        is_update: bool = False,
+    ) -> tuple[PublishedBranchInfo, bool]:
+        """Idempotently publish/update the candidate branch and record SHA lineage in external_ops."""
+        target_ref = f"{head_branch}:{candidate.candidate_id}:{candidate.patch_sha256.lower()}"
+        published_holder: list[PublishedBranchInfo] = []
+
+        def _publish(_idem_key: str) -> str:
+            info = self.transport.publish_candidate_branch(
+                run_id=run_id,
+                task_id=task_id,
+                candidate=candidate,
+                head_branch=head_branch,
+                base_branch=base_branch,
+                snapshot_tar=snapshot_tar,
+                patch_text=patch_text,
+                is_update=is_update,
+            )
+            if info.pr_diff_sha256.lower() != candidate.patch_sha256.lower():
+                raise FatalExternalError(
+                    f"PR diff SHA-256 ({info.pr_diff_sha256}) != candidate patch SHA-256 "
+                    f"({candidate.patch_sha256})"
+                )
+            published_holder.append(info)
+            return format_branch_lineage_remote_id(info)
+
+        res = self.idem.execute(
+            run_id=run_id,
+            logical_op_type="SYNC_PR_HEAD",
+            target_ref=target_ref,
+            remote_lookup=lambda _k: None,
+            remote_create=_publish,
+        )
+        if published_holder:
+            info = published_holder[0]
+        else:
+            parsed = parse_branch_lineage_remote_id(res.remote_id)
+            info = PublishedBranchInfo(
+                head_branch=head_branch,
+                base_branch=base_branch,
+                base_commit_sha=parsed.get("base", ""),
+                head_commit_sha=parsed.get("head_commit_sha", ""),
+                pr_diff_sha256=parsed.get("pr_diff_sha256", candidate.patch_sha256.lower()),
+                sent_patch_sha256=parsed.get("sent_patch_sha256", candidate.patch_sha256.lower()),
+                is_update=is_update,
+            )
+        self._published_branches[(run_id, candidate.candidate_id)] = info
+        return info, res.already_committed
+
+    def _build_pr_body(
+        self,
+        *,
+        run_id: str,
+        task_id: str,
+        candidate: CandidateRecord,
+        spec_summary: str,
+        idem_key: str,
+        branch_info: PublishedBranchInfo | None = None,
+    ) -> str:
+        commit_section = ""
+        if branch_info is not None:
+            commit_section = (
+                f"- **Base Branch**: `{branch_info.base_branch}` (`{branch_info.base_commit_sha}`)\n"
+                f"- **Head Branch**: `{branch_info.head_branch}` (`{branch_info.head_commit_sha}`)\n"
+                f"- **PR Diff SHA-256**: `{branch_info.pr_diff_sha256}`\n"
+            )
+        return embed_idem_marker(
+            (
+                f"## Isolated Verification Review Request\n\n"
+                f"- **Run ID**: `{run_id}`\n"
+                f"- **Task ID**: `{task_id}`\n"
+                f"- **Current Candidate**: `{candidate.candidate_id}`\n"
+                f"- **Target Patch SHA-256**: `{candidate.patch_sha256}`\n"
+                f"{commit_section}\n"
+                f"### Task Specification\n\n{spec_summary}\n"
+            ),
+            idem_key,
+        )
+
     def ensure_review_pr(
         self,
         *,
@@ -496,22 +944,39 @@ class CloudReviewClient:
         spec_summary: str,
         head_branch: str,
         base_branch: str = "main",
+        snapshot_tar: Path | None = None,
+        patch_text: str | None = None,
     ) -> str:
-        """Idempotently create an anonymized review PR for a run (zero leakage of original PR info)."""
+        """Idempotently create or update an anonymized review PR for a run (zero leakage)."""
         target_ref = f"pr:{run_id}"
         title = f"[Swarm-P1] {task_id} ({run_id})"
+        create_pr_idem_key = compute_idem_key(run_id, "CREATE_PR", target_ref)
+        existing_pr_op = self.db.get_external_op(create_pr_idem_key)
+        is_update = bool(
+            existing_pr_op
+            and existing_pr_op["status"] == ExternalOpStatus.COMMITTED.value
+            and existing_pr_op.get("remote_id")
+        )
+
+        branch_info, sync_already_committed = self.sync_candidate_branch(
+            run_id=run_id,
+            task_id=task_id,
+            candidate=candidate,
+            head_branch=head_branch,
+            base_branch=base_branch,
+            snapshot_tar=snapshot_tar,
+            patch_text=patch_text,
+            is_update=is_update,
+        )
 
         def _create(idem_key: str) -> str:
-            body = embed_idem_marker(
-                (
-                    f"## Isolated Verification Review Request\n\n"
-                    f"- **Run ID**: `{run_id}`\n"
-                    f"- **Task ID**: `{task_id}`\n"
-                    f"- **Initial Candidate**: `{candidate.candidate_id}`\n"
-                    f"- **Target Patch SHA-256**: `{candidate.patch_sha256}`\n\n"
-                    f"### Task Specification\n\n{spec_summary}\n"
-                ),
-                idem_key,
+            body = self._build_pr_body(
+                run_id=run_id,
+                task_id=task_id,
+                candidate=candidate,
+                spec_summary=spec_summary,
+                idem_key=idem_key,
+                branch_info=branch_info,
             )
             return self.transport.create_pr(
                 title=title,
@@ -528,6 +993,16 @@ class CloudReviewClient:
             remote_lookup=self.transport.find_pr_by_idem_key,
             remote_create=_create,
         )
+        if res.already_committed and not sync_already_committed:
+            updated_body = self._build_pr_body(
+                run_id=run_id,
+                task_id=task_id,
+                candidate=candidate,
+                spec_summary=spec_summary,
+                idem_key=create_pr_idem_key,
+                branch_info=branch_info,
+            )
+            self.transport.update_pr(res.remote_id, title=title, body=updated_body)
         return res.remote_id
 
     def post_review_request(
@@ -538,9 +1013,33 @@ class CloudReviewClient:
         candidate: CandidateRecord,
         patch_text: str,
         reason: str = "initial_review",
+        head_commit_sha: str | None = None,
+        base_commit_sha: str | None = None,
+        pr_diff_sha256: str | None = None,
     ) -> str:
-        """Idempotently post a review request specifying exact candidate_id and patch_sha256."""
+        """Idempotently post a review request bound to exact candidate_id, commit SHA, and patch SHA-256."""
         target_ref = f"{candidate.candidate_id}:{candidate.patch_sha256[:12]}:{reason}"
+        branch_info = self.get_published_branch_info(run_id, candidate.candidate_id)
+        eff_head_sha = head_commit_sha or (branch_info.head_commit_sha if branch_info else "")
+        eff_base_sha = base_commit_sha or (branch_info.base_commit_sha if branch_info else "")
+        eff_pr_diff_sha = (
+            pr_diff_sha256
+            or (branch_info.pr_diff_sha256 if branch_info else "")
+        ).lower()
+        expected_patch_sha = candidate.patch_sha256.lower()
+        if eff_pr_diff_sha and eff_pr_diff_sha != expected_patch_sha:
+            raise FatalExternalError(
+                f"Cannot post review request: PR diff SHA-256 ({eff_pr_diff_sha}) != "
+                f"candidate patch SHA-256 ({expected_patch_sha})"
+            )
+
+        commit_lines = ""
+        if eff_head_sha:
+            commit_lines += f"- `target_commit_sha`: `{eff_head_sha}`\n"
+        if eff_base_sha:
+            commit_lines += f"- `base_commit_sha`: `{eff_base_sha}`\n"
+        if eff_pr_diff_sha:
+            commit_lines += f"- `pr_diff_sha256`: `{eff_pr_diff_sha}`\n"
 
         def _create(idem_key: str) -> str:
             body = embed_idem_marker(
@@ -549,7 +1048,8 @@ class CloudReviewClient:
                     f"Please review the candidate patch below and reply with a fenced `yaml` block "
                     f"conforming to `schema_version: \"v1\"`.\n\n"
                     f"- `target_candidate_id`: `{candidate.candidate_id}`\n"
-                    f"- `target_patch_sha256`: `{candidate.patch_sha256}`\n\n"
+                    f"- `target_patch_sha256`: `{candidate.patch_sha256}`\n"
+                    f"{commit_lines}\n"
                     f"```diff\n{patch_text}\n```\n"
                 ),
                 idem_key,

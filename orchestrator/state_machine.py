@@ -6,7 +6,9 @@ Reference: DESIGN.md Section 4 & 6.3, EXPERIMENT_PROTOCOL.md Section 2 & 4.
 from __future__ import annotations
 
 import shutil
+import subprocess
 import time
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,6 +21,7 @@ from orchestrator.gate1_runner import (
     WORKDIR_MISMATCH_EXIT_CODE,
     Gate1Result,
     Gate1Runner,
+    check_protected_paths,
     compute_error_hash,
     diff_workdir_states,
     extract_candidate_patch,
@@ -29,7 +32,16 @@ from orchestrator.idempotency import (
     TransientExternalError,
     extract_idem_marker,
 )
-from orchestrator.llm_client import GenerationRequest, GenerationResponse, LocalLLMClient, LocalLLMResourceError
+from orchestrator.llm_client import (
+    DEFAULT_MAX_CONTEXT_CHARS,
+    DEFAULT_MAX_PREVIOUS_PATCH_CHARS,
+    TRUNCATION_MARKER,
+    GenerationRequest,
+    GenerationResponse,
+    LocalLLMClient,
+    LocalLLMResourceError,
+    collect_source_context,
+)
 from orchestrator.models import (
     AgentVerdict,
     Arm,
@@ -81,6 +93,9 @@ class RunStateMachine:
         snapshots_dir: Path,
         cloud_client: CloudReviewClient | None = None,
         hooks: RunExecutionHooks | None = None,
+        max_context_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
+        max_previous_patch_chars: int = DEFAULT_MAX_PREVIOUS_PATCH_CHARS,
+        forbidden_terms: Sequence[str] | None = None,
     ) -> None:
         self.db = db
         self.sync = sync_backup
@@ -91,6 +106,9 @@ class RunStateMachine:
         self.snapshots_dir = Path(snapshots_dir)
         self.cloud_client = cloud_client
         self.hooks = hooks or RunExecutionHooks()
+        self.max_context_chars = max_context_chars
+        self.max_previous_patch_chars = max_previous_patch_chars
+        self.forbidden_terms = tuple(forbidden_terms or ())
 
     def execute_run(self, run_id: str) -> RunRecord:
         run = self.db.get_run(run_id)
@@ -130,6 +148,8 @@ class RunStateMachine:
         last_error_hash: str | None = None
         same_error_streak = 0
         feedback = ""
+        previous_candidate_id: str | None = None
+        previous_patch_text = ""
         pr_id: str | None = None
         seen_comment_ids: set[str] = set()
 
@@ -156,6 +176,10 @@ class RunStateMachine:
             for cand in reversed(existing_cands):
                 if cand.rejection_reason:
                     feedback = cand.rejection_reason
+                    previous_candidate_id = cand.candidate_id
+                    patch_file = self.sync.ledger_repo_dir / cand.patch_path
+                    if patch_file.is_file():
+                        previous_patch_text = patch_file.read_text(encoding="utf-8")
                     break
 
         def _elapsed_wall() -> float:
@@ -257,6 +281,9 @@ class RunStateMachine:
                     candidate=chosen_cand,
                     spec_summary=spec_text,
                     head_branch=f"swarm/{run_id}",
+                    base_branch=f"swarm/base/{run_id}",
+                    snapshot_tar=snapshot_tar,
+                    patch_text=chosen_patch_text,
                 )
                 review_request_comment_id = self._reconnect_gate2_review_request(
                     run_id=run_id,
@@ -342,6 +369,8 @@ class RunStateMachine:
                 feedback = str(
                     gate2_outcome.get("feedback", "Gate 2 requested changes")
                 )
+                previous_candidate_id = chosen_cand.candidate_id
+                previous_patch_text = chosen_patch_text
                 _transition(
                     RunState.REFINING,
                     event={
@@ -364,18 +393,60 @@ class RunStateMachine:
                 num_slots = self.freeze_cfg.budgets.parallel_slots_g3_g4 if arm.is_multi else 1
                 slot_names = [f"qwen4-slot-{i + 1}" for i in range(num_slots)]
 
-                # Materialize fresh isolated workspace per slot (zero hidden_assets!)
+                # Materialize isolated workspace per slot (zero hidden_assets!),
+                # carrying over the previous candidate's state on refinement iterations (P2).
                 slot_workdirs: dict[str, Path] = {}
                 slot_base_shas: dict[str, str] = {}
+                slot_prev_applied: dict[str, bool] = {}
                 for slot in slot_names:
                     ws = run_workdir_base / f"iter-{iteration_no}" / slot
                     if ws.exists():
                         shutil.rmtree(ws)
                     slot_base_shas[slot] = materialize_isolated_workspace(snapshot_tar, ws)
+                    slot_prev_applied[slot] = _apply_previous_patch_if_safe(
+                        ws,
+                        previous_patch_text,
+                        self.gate1_runner.protected_paths_file,
+                        slot_base_shas[slot],
+                    )
                     slot_workdirs[slot] = ws
 
                 # Execute generation (parallel across slots for G3/G4)
                 def _run_slot_gen(slot: str) -> tuple[str, GenerationResponse]:
+                    source_files, ctx_meta = collect_source_context(
+                        slot_workdirs[slot],
+                        spec_text=spec_text,
+                        feedback=feedback,
+                        previous_patch_text=previous_patch_text,
+                        max_context_chars=self.max_context_chars,
+                        protected_paths_file=self.gate1_runner.protected_paths_file,
+                        forbidden_terms=self.forbidden_terms,
+                    )
+                    req_prev_patch = previous_patch_text
+                    prev_patch_truncated = False
+                    if (
+                        req_prev_patch
+                        and self.max_previous_patch_chars > 0
+                        and len(req_prev_patch) > self.max_previous_patch_chars
+                    ):
+                        if self.max_previous_patch_chars > len(TRUNCATION_MARKER):
+                            req_prev_patch = (
+                                req_prev_patch[
+                                    : self.max_previous_patch_chars - len(TRUNCATION_MARKER)
+                                ]
+                                + TRUNCATION_MARKER
+                            )
+                        else:
+                            req_prev_patch = req_prev_patch[: self.max_previous_patch_chars]
+                        prev_patch_truncated = True
+                    ctx_meta["previous_candidate_included"] = bool(
+                        previous_candidate_id or req_prev_patch
+                    )
+                    ctx_meta["previous_candidate_id"] = previous_candidate_id
+                    ctx_meta["previous_patch_applied_to_workdir"] = bool(
+                        slot_prev_applied.get(slot, False)
+                    )
+                    ctx_meta["previous_patch_truncated"] = prev_patch_truncated
                     req = GenerationRequest(
                         run_id=run_id,
                         task_id=task.task_id,
@@ -384,6 +455,11 @@ class RunStateMachine:
                         spec_text=spec_text,
                         feedback=feedback,
                         workdir=slot_workdirs[slot],
+                        source_files=source_files,
+                        previous_candidate_id=previous_candidate_id,
+                        previous_patch_text=req_prev_patch,
+                        context_metadata=ctx_meta,
+                        forbidden_terms=self.forbidden_terms,
                     )
                     return slot, self.llm_client.generate(req)
 
@@ -435,7 +511,7 @@ class RunStateMachine:
                     event={"event": "enter_gate1", "iteration_no": iteration_no, "slots": slot_names},
                 )
                 passed_entries: list[dict[str, Any]] = []
-                failed_results: list[tuple[CandidateRecord, Gate1Result]] = []
+                failed_results: list[tuple[CandidateRecord, Gate1Result, str]] = []
                 patch_files_created: list[Path] = []
 
                 for slot_idx, (slot, _gres) in enumerate(gen_results, start=1):
@@ -561,7 +637,7 @@ class RunStateMachine:
                             created_at=utc_now_iso(),
                         )
                         self.db.insert_candidate(cand)
-                        failed_results.append((cand, g1_res))
+                        failed_results.append((cand, g1_res, patch_text))
 
                 if patch_files_created:
                     self.sync.commit_ledger(
@@ -571,7 +647,7 @@ class RunStateMachine:
 
                 # All slots failed Gate 1
                 if not passed_entries:
-                    rep_res = failed_results[0][1]
+                    rep_cand, rep_res, rep_patch_text = failed_results[0]
                     if rep_res.error_hash and rep_res.error_hash == last_error_hash:
                         same_error_streak += 1
                     else:
@@ -590,6 +666,8 @@ class RunStateMachine:
                         )
                     metrics["retry_count"] += 1
                     feedback = f"Gate 1 failed at {rep_res.failed_step}: {rep_res.error_summary}"
+                    previous_candidate_id = rep_cand.candidate_id
+                    previous_patch_text = rep_patch_text
                     _transition(
                         RunState.REFINING,
                         event={
@@ -661,13 +739,39 @@ class RunStateMachine:
                     candidate=chosen_cand,
                     spec_summary=spec_text,
                     head_branch=f"swarm/{run_id}",
+                    base_branch=f"swarm/base/{run_id}",
+                    snapshot_tar=snapshot_tar,
+                    patch_text=chosen_patch_text,
                 )
+                branch_info = self.cloud_client.get_published_branch_info(
+                    run_id, chosen_cand.candidate_id
+                )
+                if branch_info is not None:
+                    self.sync.append_audit_event(
+                        run_id,
+                        {
+                            "event": "pr_head_synced",
+                            "run_id": run_id,
+                            "pr_id": pr_id,
+                            "candidate_id": chosen_cand.candidate_id,
+                            "head_branch": branch_info.head_branch,
+                            "base_branch": branch_info.base_branch,
+                            "head_commit_sha": branch_info.head_commit_sha,
+                            "base_commit_sha": branch_info.base_commit_sha,
+                            "pr_diff_sha256": branch_info.pr_diff_sha256,
+                            "sent_patch_sha256": chosen_cand.patch_sha256,
+                            "is_update": branch_info.is_update,
+                        },
+                    )
                 review_request_comment_id = self.cloud_client.post_review_request(
                     run_id=run_id,
                     pr_id=pr_id,
                     candidate=chosen_cand,
                     patch_text=chosen_patch_text,
                     reason=f"iter-{iteration_no}",
+                    head_commit_sha=branch_info.head_commit_sha if branch_info else None,
+                    base_commit_sha=branch_info.base_commit_sha if branch_info else None,
+                    pr_diff_sha256=branch_info.pr_diff_sha256 if branch_info else None,
                 )
                 if review_request_comment_id:
                     seen_comment_ids.add(review_request_comment_id)
@@ -735,6 +839,8 @@ class RunStateMachine:
                     )
                 metrics["retry_count"] += 1
                 feedback = str(gate2_outcome.get("feedback", "Gate 2 requested changes"))
+                previous_candidate_id = chosen_cand.candidate_id
+                previous_patch_text = chosen_patch_text
                 _transition(
                     RunState.REFINING,
                     event={
@@ -986,6 +1092,56 @@ class RunStateMachine:
                     "reason": "No further reviewer comments available in mock transport",
                 }
             time.sleep(poll_interval)
+
+
+def _apply_previous_patch_if_safe(
+    workdir: Path,
+    previous_patch_text: str,
+    protected_paths_file: Path,
+    base_sha: str,
+) -> bool:
+    """Apply the previous candidate's patch to workdir if valid and free of protected path violations."""
+    if not previous_patch_text:
+        return False
+
+    apply_res = subprocess.run(
+        ["git", "-C", str(workdir), "apply", "--whitespace=nowarn", "-"],
+        input=previous_patch_text,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if apply_res.returncode != 0:
+        subprocess.run(
+            ["git", "-C", str(workdir), "checkout", "--", "."],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        subprocess.run(
+            ["git", "-C", str(workdir), "clean", "-fd"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return False
+
+    violation = check_protected_paths(workdir, protected_paths_file, base_sha=base_sha)
+    if violation is not None:
+        subprocess.run(
+            ["git", "-C", str(workdir), "checkout", "--", "."],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        subprocess.run(
+            ["git", "-C", str(workdir), "clean", "-fd"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return False
+    return True
 
 
 def _apply_file_edits(workdir: Path, file_edits: dict[str, str]) -> None:
