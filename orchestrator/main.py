@@ -9,7 +9,8 @@ from pathlib import Path
 
 from orchestrator.cloud_review_client import CloudReviewClient, GitHubCLITransport
 from orchestrator.config import (
-    compute_experiment_freeze_sha256,
+    build_freeze_manifest,
+    compute_freeze_manifest_sha256,
     load_experiment_freeze,
     load_node_paths,
 )
@@ -25,7 +26,11 @@ from orchestrator.execution_backend import LocalSubprocessBackend, create_execut
 from orchestrator.gate1_runner import Gate1Runner
 from orchestrator.llm_client import StrataHTTPClient
 from orchestrator.models import RunState
-from orchestrator.scheduler import ExperimentScheduler, reconcile_on_startup
+from orchestrator.scheduler import (
+    ExperimentScheduler,
+    FreezeManifestMismatchError,
+    reconcile_on_startup,
+)
 from orchestrator.state_machine import RunStateMachine
 from orchestrator.sync_backup import LedgerIntegrityError, LedgerSyncBackup
 
@@ -153,16 +158,68 @@ def cli_main(argv: list[str] | None = None) -> int:
         if args.command == "run":
             db.initialize()
             protected_file = Path(cp["protected_paths_file"])
-            freeze_sha = compute_experiment_freeze_sha256(args.freeze_config, protected_file)
-            backend = create_execution_backend(
-                freeze_cfg.execution_mode, node_paths, freeze_cfg.budgets
-            )
             mode_key = (
                 "compute_plane_mode_a"
                 if freeze_cfg.execution_mode.value == "MODE_A_EVO"
                 else "compute_plane_mode_b"
             )
             compute_cfg = node_paths[mode_key]
+            snapshots_dir = Path(compute_cfg["snapshots_dir"])
+            tasks_by_id = {t.task_id: t for t in db.list_tasks()}
+            target_task_ids = (
+                list(args.task_id) if args.task_id else sorted(tasks_by_id.keys())
+            )
+            snapshot_refs: dict[str, Path | str] = {}
+            spec_paths: dict[str, Path] = {}
+            gate_profile_paths: dict[str, Path] = {}
+            planned_runs: list[dict[str, str]] = []
+            for tid in target_task_ids:
+                task = tasks_by_id.get(tid)
+                if task is not None:
+                    snap_tar = snapshots_dir / f"{task.task_id}.tar"
+                    snapshot_refs[task.task_id] = (
+                        snap_tar if snap_tar.is_file() else task.snapshot_sha
+                    )
+                    spec_p = Path(task.spec_path)
+                    if spec_p.is_file():
+                        spec_paths[task.task_id] = spec_p
+                    prof_p = Path(task.gate1_profile_path)
+                    if prof_p.is_file():
+                        gate_profile_paths[task.task_id] = prof_p
+                for arm in freeze_cfg.arms_enabled:
+                    short_arm = arm.value.split("_")[0].lower()
+                    planned_runs.append(
+                        {
+                            "run_id": f"run-{tid.lower()}-{short_arm}",
+                            "task_id": tid,
+                            "arm": arm.value,
+                        }
+                    )
+            prompt_paths: list[Path] = []
+            if cp.get("prompts_dir"):
+                p_dir = Path(cp["prompts_dir"])
+                if p_dir.is_dir():
+                    prompt_paths = sorted(p for p in p_dir.rglob("*") if p.is_file())
+            rubric_paths: list[Path] = []
+            if cp.get("rubric_file"):
+                r_file = Path(cp["rubric_file"])
+                if r_file.is_file():
+                    rubric_paths = [r_file]
+            freeze_manifest = build_freeze_manifest(
+                args.freeze_config,
+                protected_file,
+                node_paths_file=args.node_paths,
+                snapshot_refs=snapshot_refs,
+                spec_paths=spec_paths,
+                gate_profile_paths=gate_profile_paths,
+                prompt_template_paths=prompt_paths,
+                rubric_paths=rubric_paths,
+                planned_runs=planned_runs,
+            )
+            freeze_sha = compute_freeze_manifest_sha256(freeze_manifest)
+            backend = create_execution_backend(
+                freeze_cfg.execution_mode, node_paths, freeze_cfg.budgets
+            )
             gate1 = Gate1Runner(
                 backend,
                 protected_file,
@@ -326,6 +383,9 @@ def cli_main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 21
+    except FreezeManifestMismatchError as exc:
+        print(f"FREEZE_MISMATCH_ERROR: {exc}", file=sys.stderr)
+        return 22
     finally:
         db.close()
 

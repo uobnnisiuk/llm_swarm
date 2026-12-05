@@ -60,8 +60,8 @@ class ParsedCloudReview:
     confidence: str
     findings: list[dict[str, Any]] = field(default_factory=list)
     unresolved_questions: list[str] = field(default_factory=list)
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
     token_usage_available: bool = False
     evidence: Any = None
 
@@ -249,20 +249,16 @@ def parse_structured_review_yaml(comment_body: str) -> ParsedCloudReview:
     if usage is not None and not isinstance(usage, dict):
         raise ReviewFormatError("'token_usage' must be a mapping")
     usage = usage or {}
-    token_avail = "prompt_tokens" in usage or "completion_tokens" in usage
-    if token_avail:
-        raw_pt = usage.get("prompt_tokens", 0)
-        raw_ct = usage.get("completion_tokens", 0)
-        if isinstance(raw_pt, bool) or isinstance(raw_ct, bool):
-            raise ReviewFormatError("'token_usage' values must be integers")
-        try:
-            prompt_tokens = int(raw_pt)
-            completion_tokens = int(raw_ct)
-        except (TypeError, ValueError) as exc:
-            raise ReviewFormatError(f"Invalid 'token_usage' values: {exc}") from exc
-    else:
-        prompt_tokens = 0
-        completion_tokens = 0
+    raw_pt = usage.get("prompt_tokens")
+    raw_ct = usage.get("completion_tokens")
+    if isinstance(raw_pt, bool) or isinstance(raw_ct, bool):
+        raise ReviewFormatError("'token_usage' values must be integers")
+    try:
+        prompt_tokens: int | None = int(raw_pt) if raw_pt is not None else None
+        completion_tokens: int | None = int(raw_ct) if raw_ct is not None else None
+    except (TypeError, ValueError) as exc:
+        raise ReviewFormatError(f"Invalid 'token_usage' values: {exc}") from exc
+    token_avail = (prompt_tokens is not None) or (completion_tokens is not None)
 
     evidence: Any = data.get("evidence")
     if decision == "REFUTE_HYPOTHESIS":

@@ -304,20 +304,33 @@ class TestStep5EvaluatorPreflightReport(unittest.TestCase):
         g1_rep = report["arms"]["G1_SINGLE_NO_CLOUD"]
         g2_rep = report["arms"]["G2_SINGLE_WITH_CLOUD"]
 
+        self.assertEqual(g1_rep["planned_runs"], 6)
         self.assertEqual(g1_rep["fp_count"], 1)
         self.assertEqual(g1_rep["fpr"], 1.0)
+        self.assertEqual(g1_rep["false_acceptance_rate"], 1.0)
         self.assertEqual(g1_rep["independent_pass_rate"], 0.0)
 
-        self.assertEqual(g2_rep["independent_pass_rate"], 1.0)
+        # G3: evaluation split uses planned denominator (6/arm); completed-only rate is 1.0
+        self.assertEqual(g2_rep["planned_runs"], 6)
+        self.assertEqual(g2_rep["independent_pass_rate"], round(1 / 6, 4))
+        self.assertEqual(g2_rep["independent_pass_rate_completed"], 1.0)
         self.assertEqual(g2_rep["fp_count"], 0)
+        self.assertEqual(g2_rep["false_acceptance_rate"], 0.0)
         self.assertEqual(g2_rep["fn_candidate_count"], 1)
         self.assertEqual(g2_rep["fnr_candidate"], 1.0)
-        self.assertEqual(g2_rep["fn_run_count"], 1)
+        self.assertEqual(g2_rep["excessive_rejection_rate_candidate"], 1.0)
+        # G2: final selection independently PASSED, so NOT a lost-solution run
+        self.assertEqual(g2_rep["fn_run_count"], 0)
+        self.assertEqual(g2_rep["lost_solution_run_count"], 0)
         self.assertEqual(g2_rep["weighted_value_total"], 3 * (3 + 3 + 2))
+        self.assertEqual(g2_rep["weighted_value_scored_count"], 1)
+        self.assertEqual(g2_rep["weighted_value_denominator"], 1)
+        self.assertEqual(g2_rep["weighted_value_missing_count"], 0)
 
         md = render_markdown_report(report)
         self.assertIn("G1_SINGLE_NO_CLOUD", md)
         self.assertIn("G2_SINGLE_WITH_CLOUD", md)
+        self.assertIn("スロット秒", md)
 
 
 if __name__ == "__main__":

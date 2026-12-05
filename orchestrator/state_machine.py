@@ -49,6 +49,13 @@ class WallClockTimeoutError(RuntimeError):
     """Raised when a run exceeds budgets.max_wall_time_per_run_sec."""
 
 
+def _add_optional_tokens(current: int | None, delta: int | None) -> int | None:
+    """Accumulate optional token counts while keeping missing (None) distinct from 0."""
+    if delta is None:
+        return current
+    return (current or 0) + delta
+
+
 @dataclass
 class RunExecutionHooks:
     """Optional hooks for deterministic testing (e.g., AT-13 crash injection, mock cloud replies)."""
@@ -251,8 +258,12 @@ class RunStateMachine:
                 slot_write_errors: dict[str, str] = {}
                 for slot, gres in gen_results:
                     metrics["gpu_occupancy_sec"] += gres.gpu_occupancy_sec
-                    metrics["local_prompt_tokens"] += gres.prompt_tokens
-                    metrics["local_completion_tokens"] += gres.completion_tokens
+                    metrics["local_prompt_tokens"] = _add_optional_tokens(
+                        metrics["local_prompt_tokens"], gres.prompt_tokens
+                    )
+                    metrics["local_completion_tokens"] = _add_optional_tokens(
+                        metrics["local_completion_tokens"], gres.completion_tokens
+                    )
                     if gres.refute_hypothesis and gres.refutation_evidence:
                         refutation_hit = (slot, gres)
                     else:
@@ -663,8 +674,12 @@ class RunStateMachine:
                 if not outcome.is_authorized:
                     continue
                 if outcome.parsed_review and outcome.parsed_review.token_usage_available:
-                    metrics["cloud_prompt_tokens"] += outcome.parsed_review.prompt_tokens
-                    metrics["cloud_completion_tokens"] += outcome.parsed_review.completion_tokens
+                    metrics["cloud_prompt_tokens"] = _add_optional_tokens(
+                        metrics["cloud_prompt_tokens"], outcome.parsed_review.prompt_tokens
+                    )
+                    metrics["cloud_completion_tokens"] = _add_optional_tokens(
+                        metrics["cloud_completion_tokens"], outcome.parsed_review.completion_tokens
+                    )
 
                 if outcome.format_error is not None:
                     format_repairs += 1

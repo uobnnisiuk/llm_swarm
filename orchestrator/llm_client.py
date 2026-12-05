@@ -34,8 +34,8 @@ class GenerationRequest:
 @dataclass
 class GenerationResponse:
     file_edits: dict[str, str] = field(default_factory=dict)
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
     gpu_occupancy_sec: float = 0.0
     refute_hypothesis: bool = False
     refutation_evidence: str | None = None
@@ -124,13 +124,27 @@ class StrataHTTPClient(LocalLLMClient):
             raise LocalLLMResourceError(f"Strata inference error: {exc}") from exc
         gpu_sec = round(time.monotonic() - t0, 4)
 
-        usage = body.get("usage") or {}
+        usage = body.get("usage")
+        if not isinstance(usage, dict):
+            usage = {}
+        raw_pt = usage.get("prompt_tokens")
+        raw_ct = usage.get("completion_tokens")
+        prompt_tokens = (
+            int(raw_pt)
+            if raw_pt is not None and not isinstance(raw_pt, bool)
+            else None
+        )
+        completion_tokens = (
+            int(raw_ct)
+            if raw_ct is not None and not isinstance(raw_ct, bool)
+            else None
+        )
         content = body["choices"][0]["message"]["content"]
         parsed = json.loads(content)
         return GenerationResponse(
             file_edits={str(k): str(v) for k, v in (parsed.get("file_edits") or {}).items()},
-            prompt_tokens=int(usage.get("prompt_tokens", 0)),
-            completion_tokens=int(usage.get("completion_tokens", 0)),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
             gpu_occupancy_sec=gpu_sec,
             refute_hypothesis=bool(parsed.get("refute_hypothesis", False)),
             refutation_evidence=parsed.get("refutation_evidence"),

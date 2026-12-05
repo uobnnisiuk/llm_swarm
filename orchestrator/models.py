@@ -131,10 +131,10 @@ class RunRecord:
     wall_time_sec: float = 0.0
     gpu_occupancy_sec: float = 0.0
     cloud_wait_sec: float = 0.0
-    local_prompt_tokens: int = 0
-    local_completion_tokens: int = 0
-    cloud_prompt_tokens: int = 0
-    cloud_completion_tokens: int = 0
+    local_prompt_tokens: int | None = None
+    local_completion_tokens: int | None = None
+    cloud_prompt_tokens: int | None = None
+    cloud_completion_tokens: int | None = None
     retry_count: int = 0
     started_at: str | None = None
     finished_at: str | None = None
