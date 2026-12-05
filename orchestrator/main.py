@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from orchestrator.backup_bundle import (
     BackupStatusCode,
@@ -30,7 +32,7 @@ from orchestrator.evaluator import (
 from orchestrator.execution_backend import LocalSubprocessBackend, create_execution_backend
 from orchestrator.gate1_runner import Gate1Runner
 from orchestrator.llm_client import StrataHTTPClient
-from orchestrator.models import RunState
+from orchestrator.models import ExecutionMode, ExperimentFreezeConfig, RunState
 from orchestrator.scheduler import (
     ExperimentScheduler,
     FreezeManifestMismatchError,
@@ -38,6 +40,102 @@ from orchestrator.scheduler import (
 )
 from orchestrator.state_machine import RunStateMachine
 from orchestrator.sync_backup import LedgerIntegrityError, LedgerSyncBackup
+
+
+DEFAULT_EVO_OS_RAM_LIMIT_GIB = 61.4
+DEFAULT_OS_RESERVED_RAM_GIB = 21.4
+DEFAULT_SAFETY_MARGIN_GIB = 4.0
+ALLOWED_GATE1_NETWORKS: tuple[str, ...] = ("none",)
+
+
+class StartupConfigValidationError(ValueError):
+    """Raised when startup configuration violates experimental memory or isolation ceilings."""
+
+
+def validate_startup_config(
+    freeze_cfg: ExperimentFreezeConfig,
+    node_paths: Mapping[str, Any],
+) -> None:
+    """Enforce memory envelope (experimental slot + OS reservation + safety margin <= ceiling)."""
+    budgets = freeze_cfg.budgets
+    if budgets.strata_host_ram_limit_gib <= 0:
+        raise StartupConfigValidationError(
+            f"strata_host_ram_limit_gib must be > 0, got {budgets.strata_host_ram_limit_gib}"
+        )
+    if budgets.container_memory_limit_gib <= 0:
+        raise StartupConfigValidationError(
+            f"container_memory_limit_gib must be > 0, got {budgets.container_memory_limit_gib}"
+        )
+
+    mode_a_cfg = node_paths.get("compute_plane_mode_a") or {}
+    os_ram_limit_gib = float(
+        mode_a_cfg.get("os_ram_limit_gib", DEFAULT_EVO_OS_RAM_LIMIT_GIB)
+    )
+    os_reserved_ram_gib = float(
+        mode_a_cfg.get("os_reserved_ram_gib", DEFAULT_OS_RESERVED_RAM_GIB)
+    )
+    safety_margin_gib = float(
+        mode_a_cfg.get("safety_margin_gib", DEFAULT_SAFETY_MARGIN_GIB)
+    )
+
+    if os_ram_limit_gib <= 0:
+        raise StartupConfigValidationError(
+            f"compute_plane_mode_a.os_ram_limit_gib must be > 0, got {os_ram_limit_gib}"
+        )
+    if os_reserved_ram_gib < DEFAULT_OS_RESERVED_RAM_GIB:
+        raise StartupConfigValidationError(
+            f"compute_plane_mode_a.os_reserved_ram_gib ({os_reserved_ram_gib} GiB) "
+            f"must be >= {DEFAULT_OS_RESERVED_RAM_GIB} GiB"
+        )
+    if safety_margin_gib < DEFAULT_SAFETY_MARGIN_GIB:
+        raise StartupConfigValidationError(
+            f"compute_plane_mode_a.safety_margin_gib ({safety_margin_gib} GiB) "
+            f"must be >= {DEFAULT_SAFETY_MARGIN_GIB} GiB"
+        )
+
+    if freeze_cfg.execution_mode == ExecutionMode.MODE_A_EVO:
+        total_required = (
+            budgets.strata_host_ram_limit_gib
+            + budgets.container_memory_limit_gib
+            + os_reserved_ram_gib
+            + safety_margin_gib
+        )
+        if round(total_required, 6) > round(os_ram_limit_gib, 6):
+            raise StartupConfigValidationError(
+                "Memory budget exceeds EVO-X3 ceiling in MODE_A_EVO: "
+                f"strata({budgets.strata_host_ram_limit_gib}) + "
+                f"container({budgets.container_memory_limit_gib}) + "
+                f"os_reserved({os_reserved_ram_gib}) + "
+                f"margin({safety_margin_gib}) = {total_required:.2f} GiB > "
+                f"os_ram_limit_gib({os_ram_limit_gib:.2f} GiB)"
+            )
+    elif freeze_cfg.execution_mode == ExecutionMode.MODE_B_K8_BUILD_SPLIT:
+        evo_required = (
+            budgets.strata_host_ram_limit_gib
+            + os_reserved_ram_gib
+            + safety_margin_gib
+        )
+        if round(evo_required, 6) > round(os_ram_limit_gib, 6):
+            raise StartupConfigValidationError(
+                "Memory budget exceeds EVO-X3 ceiling in MODE_B_K8_BUILD_SPLIT: "
+                f"strata({budgets.strata_host_ram_limit_gib}) + "
+                f"os_reserved({os_reserved_ram_gib}) + "
+                f"margin({safety_margin_gib}) = {evo_required:.2f} GiB > "
+                f"os_ram_limit_gib({os_ram_limit_gib:.2f} GiB)"
+            )
+        mode_b_cfg = node_paths.get("compute_plane_mode_b") or {}
+        if mode_b_cfg.get("os_ram_limit_gib") is not None:
+            k8_limit = float(mode_b_cfg["os_ram_limit_gib"])
+            k8_reserved = float(mode_b_cfg.get("os_reserved_ram_gib", 0.0))
+            k8_margin = float(mode_b_cfg.get("safety_margin_gib", DEFAULT_SAFETY_MARGIN_GIB))
+            k8_required = budgets.container_memory_limit_gib + k8_reserved + k8_margin
+            if round(k8_required, 6) > round(k8_limit, 6):
+                raise StartupConfigValidationError(
+                    "Container memory budget exceeds Mode B node ceiling: "
+                    f"container({budgets.container_memory_limit_gib}) + "
+                    f"os_reserved({k8_reserved}) + margin({k8_margin}) = {k8_required:.2f} GiB > "
+                    f"os_ram_limit_gib({k8_limit:.2f} GiB)"
+                )
 
 
 def cli_main(argv: list[str] | None = None) -> int:
@@ -117,6 +215,13 @@ def cli_main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     freeze_cfg = load_experiment_freeze(args.freeze_config)
     node_paths = load_node_paths(args.node_paths)
+
+    if args.command in ("run", "evaluate"):
+        try:
+            validate_startup_config(freeze_cfg, node_paths)
+        except StartupConfigValidationError as exc:
+            print(f"CONFIG_VALIDATION_ERROR: {exc}", file=sys.stderr)
+            return 24
 
     cp = node_paths["control_plane"]
     gw = node_paths.get("gateway_and_backup", {})
@@ -279,6 +384,8 @@ def cli_main(argv: list[str] | None = None) -> int:
                 nuget_cache_dir=Path(compute_cfg["nuget_cache_dir"])
                 if compute_cfg.get("nuget_cache_dir")
                 else None,
+                max_memory_limit_gib=freeze_cfg.budgets.container_memory_limit_gib,
+                allowed_networks=ALLOWED_GATE1_NETWORKS,
             )
             mode_a_cfg = node_paths["compute_plane_mode_a"]
             llm = StrataHTTPClient(
@@ -439,6 +546,9 @@ def cli_main(argv: list[str] | None = None) -> int:
     except FreezeManifestMismatchError as exc:
         print(f"FREEZE_MISMATCH_ERROR: {exc}", file=sys.stderr)
         return 22
+    except StartupConfigValidationError as exc:
+        print(f"CONFIG_VALIDATION_ERROR: {exc}", file=sys.stderr)
+        return 24
     finally:
         db.close()
 

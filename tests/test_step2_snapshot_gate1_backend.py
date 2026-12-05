@@ -164,27 +164,52 @@ class TestStep2SnapshotGate1Backend(unittest.TestCase):
 
     def test_at08_mode_a_and_mode_b_switch_via_config_only(self) -> None:
         node_paths = load_node_paths(REPO_ROOT / "config" / "node_paths.yaml")
-        node_paths["compute_plane_mode_b"]["ssh_target"] = "swarm@k8-plus"
         budgets = BudgetsConfig(container_memory_limit_gib=6.0)
 
+        # Control plane on k8-plus: Mode A targets evo-x3 over SSH, Mode B runs locally on k8-plus
         backend_a = create_execution_backend(ExecutionMode.MODE_A_EVO, node_paths, budgets)
-        backend_b = create_execution_backend(ExecutionMode.MODE_B_K8_BUILD_SPLIT, node_paths, budgets)
+        backend_b_local = create_execution_backend(
+            ExecutionMode.MODE_B_K8_BUILD_SPLIT, node_paths, budgets
+        )
 
-        self.assertIsInstance(backend_a, LocalContainerBackend)
-        self.assertIsInstance(backend_b, RemoteSSHContainerBackend)
+        self.assertIsInstance(backend_a, RemoteSSHContainerBackend)
+        self.assertEqual(backend_a.ssh_target, "evo-x3")
+        self.assertIsInstance(backend_b_local, LocalContainerBackend)
 
         cmd_a = backend_a.build_command(workdir=self.base, command="dotnet test")
-        cmd_b = backend_b.build_command(workdir=self.base, command="dotnet test")
+        cmd_b_local = backend_b_local.build_command(workdir=self.base, command="dotnet test")
 
-        self.assertIn("--network=none", cmd_a)
-        self.assertIn("--memory=6144m", cmd_a)
-        self.assertIn("--memory-swap=6144m", cmd_a)
-        self.assertTrue(any(":/nuget_cache:ro" in tok for tok in cmd_a))
-        self.assertFalse(any("hidden_assets" in tok for tok in cmd_a))
+        self.assertEqual(cmd_a[0], "ssh")
+        self.assertIn("evo-x3", cmd_a)
+        self.assertIn("--network=none", cmd_a[-1])
+        self.assertIn("--memory=6144m", cmd_a[-1])
+        self.assertIn("--memory-swap=6144m", cmd_a[-1])
+        self.assertIn(":/nuget_cache:ro", cmd_a[-1])
+        self.assertNotIn("hidden_assets", cmd_a[-1])
 
-        self.assertEqual(cmd_b[0], "ssh")
-        self.assertIn("swarm@k8-plus", cmd_b)
-        self.assertIn("--network=none", cmd_b[-1])
+        self.assertIn("--network=none", cmd_b_local)
+        self.assertIn("--memory=6144m", cmd_b_local)
+        self.assertIn("--memory-swap=6144m", cmd_b_local)
+        self.assertTrue(any(":/nuget_cache:ro" in tok for tok in cmd_b_local))
+        self.assertFalse(any("hidden_assets" in tok for tok in cmd_b_local))
+
+        # Mode B with explicit ssh_target uses RemoteSSHContainerBackend
+        node_paths["compute_plane_mode_b"]["ssh_target"] = "swarm@k8-plus"
+        backend_b_ssh = create_execution_backend(
+            ExecutionMode.MODE_B_K8_BUILD_SPLIT, node_paths, budgets
+        )
+        self.assertIsInstance(backend_b_ssh, RemoteSSHContainerBackend)
+        cmd_b_ssh = backend_b_ssh.build_command(workdir=self.base, command="dotnet test")
+        self.assertEqual(cmd_b_ssh[0], "ssh")
+        self.assertIn("swarm@k8-plus", cmd_b_ssh)
+        self.assertIn("--network=none", cmd_b_ssh[-1])
+
+        # Control plane on evo-x3: Mode A runs locally on evo-x3
+        node_paths["control_plane"]["host"] = "evo-x3"
+        backend_a_local = create_execution_backend(
+            ExecutionMode.MODE_A_EVO, node_paths, budgets
+        )
+        self.assertIsInstance(backend_a_local, LocalContainerBackend)
 
     def test_gate1_detects_oom_kill_exit_137(self) -> None:
         tar_path = build_stripped_tarball(self.source_repo, "HEAD", self.base / "oom.tar")

@@ -10,6 +10,8 @@ import os
 import re
 import shutil
 import subprocess
+import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -36,7 +38,7 @@ class Gate1Result:
     passed: bool
     exit_code: int
     duration_sec: float
-    peak_rss_mib: float
+    peak_rss_mib: float | None
     oom_killed: bool = False
     timed_out: bool = False
     protected_violation: ProtectedPathViolation | None = None
@@ -44,6 +46,8 @@ class Gate1Result:
     error_hash: str | None = None
     error_summary: str = ""
     step_logs: list[dict[str, Any]] = field(default_factory=list)
+    memory_measurement_status: str = "unmeasured"
+    termination_category: str = "normal"
 
 
 def resolve_trusted_base_sha(workdir: Path, base_sha: str | None = None) -> str:
@@ -265,10 +269,23 @@ class Gate1Runner:
         protected_paths_file: Path,
         *,
         nuget_cache_dir: Path | None = None,
+        max_memory_limit_gib: float = 6.0,
+        allowed_networks: Sequence[str] = ("none",),
     ) -> None:
+        if max_memory_limit_gib <= 0:
+            raise ValueError(
+                f"max_memory_limit_gib must be > 0, got {max_memory_limit_gib}"
+            )
+        normalized_networks = frozenset(
+            str(net).strip() for net in allowed_networks if str(net).strip()
+        )
+        if not normalized_networks:
+            raise ValueError("allowed_networks must contain at least one network mode")
         self.backend = backend
         self.protected_paths_file = Path(protected_paths_file)
         self.nuget_cache_dir = nuget_cache_dir
+        self.max_memory_limit_gib = float(max_memory_limit_gib)
+        self.allowed_networks = normalized_networks
 
     def run(
         self,
@@ -276,6 +293,8 @@ class Gate1Runner:
         profile_path: Path,
         *,
         step_timeout_sec: float | None = None,
+        run_deadline_monotonic: float | None = None,
+        run_budget_sec: float | None = None,
         base_sha: str | None = None,
     ) -> Gate1Result:
         # 1. Fail-Fast protected path check BEFORE any build/test command runs
@@ -291,20 +310,125 @@ class Gate1Runner:
                 passed=False,
                 exit_code=PROTECTED_PATH_EXIT_CODE,
                 duration_sec=0.0,
-                peak_rss_mib=0.0,
+                peak_rss_mib=None,
                 protected_violation=violation,
                 failed_step="protected_path_check",
                 error_hash=compute_error_hash(
                     "protected_path_check", PROTECTED_PATH_EXIT_CODE, msg, ""
                 ),
                 error_summary=msg,
+                termination_category="non_zero_exit",
             )
 
         profile = load_yaml_file(profile_path)
         base_env = {str(k): str(v) for k, v in (profile.get("environment") or {}).items()}
         container_opts = profile.get("container_options") or {}
-        mem_gib = float(container_opts.get("memory_limit_gib", 6.0))
-        network = str(container_opts.get("network", "none"))
+        if not isinstance(container_opts, dict):
+            msg = f"[GATE1_FAIL:INVALID_CONTAINER_OPTIONS] container_options must be a mapping: {profile_path}"
+            return Gate1Result(
+                passed=False,
+                exit_code=2,
+                duration_sec=0.0,
+                peak_rss_mib=None,
+                failed_step="profile_validation",
+                error_hash=compute_error_hash("profile_validation", 2, msg, ""),
+                error_summary=msg,
+                termination_category="non_zero_exit",
+            )
+
+        try:
+            mem_gib = float(
+                container_opts.get("memory_limit_gib", self.max_memory_limit_gib)
+            )
+        except (TypeError, ValueError):
+            msg = (
+                "[GATE1_FAIL:PROFILE_LIMIT_EXCEEDED] "
+                f"Invalid container_options.memory_limit_gib={container_opts.get('memory_limit_gib')!r}"
+            )
+            return Gate1Result(
+                passed=False,
+                exit_code=2,
+                duration_sec=0.0,
+                peak_rss_mib=None,
+                failed_step="profile_validation",
+                error_hash=compute_error_hash("profile_validation", 2, msg, ""),
+                error_summary=msg,
+                termination_category="non_zero_exit",
+            )
+
+        if mem_gib <= 0 or mem_gib > self.max_memory_limit_gib:
+            msg = (
+                "[GATE1_FAIL:PROFILE_LIMIT_EXCEEDED] "
+                f"Gate 1 profile memory_limit_gib={mem_gib} exceeds allowed limit "
+                f"{self.max_memory_limit_gib} GiB"
+            )
+            return Gate1Result(
+                passed=False,
+                exit_code=2,
+                duration_sec=0.0,
+                peak_rss_mib=None,
+                failed_step="profile_validation",
+                error_hash=compute_error_hash("profile_validation", 2, msg, ""),
+                error_summary=msg,
+                termination_category="non_zero_exit",
+            )
+
+        if (
+            "memory_swap_gib" in container_opts
+            and container_opts["memory_swap_gib"] is not None
+        ):
+            try:
+                swap_gib = float(container_opts["memory_swap_gib"])
+            except (TypeError, ValueError):
+                msg = (
+                    "[GATE1_FAIL:PROFILE_LIMIT_EXCEEDED] "
+                    f"Invalid container_options.memory_swap_gib={container_opts.get('memory_swap_gib')!r}"
+                )
+                return Gate1Result(
+                    passed=False,
+                    exit_code=2,
+                    duration_sec=0.0,
+                    peak_rss_mib=None,
+                    failed_step="profile_validation",
+                    error_hash=compute_error_hash("profile_validation", 2, msg, ""),
+                    error_summary=msg,
+                    termination_category="non_zero_exit",
+                )
+            if swap_gib <= 0 or swap_gib > self.max_memory_limit_gib:
+                msg = (
+                    "[GATE1_FAIL:PROFILE_LIMIT_EXCEEDED] "
+                    f"Gate 1 profile memory_swap_gib={swap_gib} exceeds allowed limit "
+                    f"{self.max_memory_limit_gib} GiB"
+                )
+                return Gate1Result(
+                    passed=False,
+                    exit_code=2,
+                    duration_sec=0.0,
+                    peak_rss_mib=None,
+                    failed_step="profile_validation",
+                    error_hash=compute_error_hash("profile_validation", 2, msg, ""),
+                    error_summary=msg,
+                    termination_category="non_zero_exit",
+                )
+
+        network = str(container_opts.get("network", "none")).strip()
+        if network not in self.allowed_networks:
+            msg = (
+                "[GATE1_FAIL:PROFILE_NETWORK_FORBIDDEN] "
+                f"Gate 1 profile network={network!r} is not allowed "
+                f"(allowed={sorted(self.allowed_networks)})"
+            )
+            return Gate1Result(
+                passed=False,
+                exit_code=2,
+                duration_sec=0.0,
+                peak_rss_mib=None,
+                failed_step="profile_validation",
+                error_hash=compute_error_hash("profile_validation", 2, msg, ""),
+                error_summary=msg,
+                termination_category="non_zero_exit",
+            )
+
         steps = profile.get("steps")
         if not isinstance(steps, list) or len(steps) == 0:
             msg = f"[GATE1_FAIL:EMPTY_PROFILE_STEPS] Gate 1 profile has no steps: {profile_path}"
@@ -312,22 +436,77 @@ class Gate1Runner:
                 passed=False,
                 exit_code=2,
                 duration_sec=0.0,
-                peak_rss_mib=0.0,
+                peak_rss_mib=None,
                 failed_step="profile_validation",
                 error_hash=compute_error_hash("profile_validation", 2, msg, ""),
                 error_summary=msg,
+                termination_category="non_zero_exit",
             )
 
         pre_state = snapshot_workdir_state(workdir)
 
         total_duration = 0.0
-        peak_rss = 0.0
+        peak_rss: float | None = None
+        measurement_status = "unmeasured"
         step_logs: list[dict[str, Any]] = []
+
+        now_start = time.monotonic()
+        if run_deadline_monotonic is not None:
+            effective_deadline: float | None = run_deadline_monotonic
+        elif run_budget_sec is not None:
+            effective_deadline = now_start + run_budget_sec
+        else:
+            effective_deadline = None
+        initial_budget_remaining: float | None = (
+            max(0.0, effective_deadline - now_start)
+            if effective_deadline is not None
+            else None
+        )
+
+        def _remaining_budget_sec() -> float | None:
+            if effective_deadline is None:
+                return None
+            wall_rem = effective_deadline - time.monotonic()
+            if initial_budget_remaining is not None:
+                dur_rem = initial_budget_remaining - total_duration
+                return min(wall_rem, dur_rem)
+            return wall_rem
+
+        def _budget_exceeded_result(failed_step: str, phase: str) -> Gate1Result:
+            msg = (
+                f"[GATE1_FAIL:RUN_BUDGET_EXCEEDED] "
+                f"Run wall-clock budget exceeded {phase} step '{failed_step}'"
+            )
+            return Gate1Result(
+                passed=False,
+                exit_code=124,
+                duration_sec=round(total_duration, 4),
+                peak_rss_mib=round(peak_rss, 2) if peak_rss is not None else None,
+                timed_out=True,
+                failed_step=failed_step,
+                error_hash=compute_error_hash(failed_step, 124, msg, ""),
+                error_summary=msg,
+                step_logs=step_logs,
+                memory_measurement_status=measurement_status,
+                termination_category="timeout",
+            )
 
         try:
             for step in steps:
                 name = str(step["name"])
                 cmd = str(step["command"])
+
+                rem_before = _remaining_budget_sec()
+                if rem_before is not None and rem_before <= 0:
+                    return _budget_exceeded_result(name, "before")
+
+                if rem_before is not None and step_timeout_sec is not None:
+                    effective_timeout: float | None = min(rem_before, step_timeout_sec)
+                elif rem_before is not None:
+                    effective_timeout = rem_before
+                else:
+                    effective_timeout = step_timeout_sec
+
                 step_env = dict(base_env)
                 for k, v in (step.get("env") or {}).items():
                     step_env[str(k)] = str(v)
@@ -336,13 +515,19 @@ class Gate1Runner:
                     workdir=workdir,
                     command=cmd,
                     env=step_env,
-                    timeout_sec=step_timeout_sec,
+                    timeout_sec=effective_timeout,
                     memory_limit_gib=mem_gib,
                     network=network,
                     nuget_cache_dir=self.nuget_cache_dir,
                 )
                 total_duration += res.duration_sec
-                peak_rss = max(peak_rss, res.peak_rss_mib)
+                if res.peak_rss_mib is not None:
+                    peak_rss = (
+                        res.peak_rss_mib
+                        if peak_rss is None
+                        else max(peak_rss, res.peak_rss_mib)
+                    )
+                    measurement_status = res.memory_measurement_status
                 step_logs.append(
                     {
                         "name": name,
@@ -350,7 +535,13 @@ class Gate1Runner:
                         "exit_code": res.exit_code,
                         "duration_sec": res.duration_sec,
                         "peak_rss_mib": res.peak_rss_mib,
+                        "memory_measurement_status": res.memory_measurement_status,
                         "oom_killed": res.oom_killed,
+                        "oom_kill_count": res.oom_kill_count,
+                        "termination_category": res.termination_category,
+                        "container_id": res.container_id,
+                        "container_cleanup_ok": res.container_cleanup_ok,
+                        "container_cleanup_detail": res.container_cleanup_detail,
                         "stdout_tail": res.stdout[-2000:],
                         "stderr_tail": res.stderr[-2000:],
                     }
@@ -361,14 +552,20 @@ class Gate1Runner:
                         passed=False,
                         exit_code=res.exit_code,
                         duration_sec=round(total_duration, 4),
-                        peak_rss_mib=round(peak_rss, 2),
+                        peak_rss_mib=round(peak_rss, 2) if peak_rss is not None else None,
                         oom_killed=res.oom_killed,
                         timed_out=(res.exit_code == 124),
                         failed_step=name,
                         error_hash=err_hash,
                         error_summary=(res.stderr or res.stdout or f"step {name} failed")[-1000:],
                         step_logs=step_logs,
+                        memory_measurement_status=measurement_status,
+                        termination_category=res.termination_category,
                     )
+
+                rem_after = _remaining_budget_sec()
+                if rem_after is not None and rem_after < 0:
+                    return _budget_exceeded_result(name, "after")
         finally:
             for rel_cleanup in profile.get("cleanup_after_run") or []:
                 target = (workdir / str(rel_cleanup)).resolve()
@@ -386,19 +583,27 @@ class Gate1Runner:
                 passed=False,
                 exit_code=WORKDIR_MISMATCH_EXIT_CODE,
                 duration_sec=round(total_duration, 4),
-                peak_rss_mib=round(peak_rss, 2),
+                peak_rss_mib=round(peak_rss, 2) if peak_rss is not None else None,
                 failed_step="workdir_consistency_check",
                 error_hash=compute_error_hash(
                     "workdir_consistency_check", WORKDIR_MISMATCH_EXIT_CODE, msg, ""
                 ),
                 error_summary=msg,
                 step_logs=step_logs,
+                memory_measurement_status=measurement_status,
+                termination_category="non_zero_exit",
             )
+
+        rem_final = _remaining_budget_sec()
+        if rem_final is not None and rem_final < 0:
+            return _budget_exceeded_result("run_budget_check", "after")
 
         return Gate1Result(
             passed=True,
             exit_code=0,
             duration_sec=round(total_duration, 4),
-            peak_rss_mib=round(peak_rss, 2),
+            peak_rss_mib=round(peak_rss, 2) if peak_rss is not None else None,
             step_logs=step_logs,
+            memory_measurement_status=measurement_status,
+            termination_category="normal",
         )

@@ -3,6 +3,7 @@
 # Production repository uobnnisiuk/footprint-sim MUST NEVER be configured as a write target.
 
 control_plane:
+  host: "k8-plus" # Control plane node hostname used to determine local vs remote SSH execution
   base_dir: "/opt/swarm-p1"
   db_path: "/opt/swarm-p1/state/swarm.db"
   ledger_repo_dir: "/opt/swarm-p1/ledger_repo"
@@ -13,6 +14,12 @@ control_plane:
 
 compute_plane_mode_a:
   host: "evo-x3"
+  ssh_target: "" # Optional user@host; when empty and host != control_plane.host, host is used over SSH
+  path_mappings: # Control-plane path prefix -> execution-node path prefix (never assume identical paths)
+    - control: "/opt/swarm-p1/workdirs"
+      remote: "/srv/swarm-worker/workdirs"
+    - control: "/opt/swarm-p1/nuget_cache"
+      remote: "/srv/swarm-worker/nuget_cache"
   container_runtime: "docker" # or "podman"
   dotnet_image: "mcr.microsoft.com/dotnet/sdk:8.0"
   nuget_cache_dir: "/srv/swarm-worker/nuget_cache" # Mounted :ro inside container
@@ -21,11 +28,14 @@ compute_plane_mode_a:
   strata_endpoint: "http://evo-x3:8080/v1/chat/completions"
   strata_model_id: "qwen4-35b-a3b-q4_k_m"
   os_ram_limit_gib: 61.4
+  os_reserved_ram_gib: 21.4
+  safety_margin_gib: 4.0
   msbuild_max_cpu_count: 2
 
 compute_plane_mode_b:
   host: "k8-plus"
   ssh_target: "" # Empty means local execution on K8 Plus; set user@host for remote SSH execution
+  path_mappings: [] # Optional list of {control: "...", remote: "..."} mappings for remote SSH execution
   container_runtime: "docker" # or "podman"
   dotnet_image: "mcr.microsoft.com/dotnet/sdk:8.0"
   nuget_cache_dir: "/opt/swarm-p1/nuget_cache"

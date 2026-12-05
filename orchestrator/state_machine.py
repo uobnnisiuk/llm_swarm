@@ -127,6 +127,9 @@ class RunStateMachine:
         run_workdir_base = self.workdirs_root / run_id
         run_start_mono = time.monotonic()
         prior_wall = run.wall_time_sec
+        run_deadline_mono = run_start_mono + max(
+            0.0, self.freeze_cfg.budgets.max_wall_time_per_run_sec - prior_wall
+        )
 
         # Cumulative metrics initialized from DB so resumed runs preserve counters
         metrics = {
@@ -184,6 +187,9 @@ class RunStateMachine:
 
         def _elapsed_wall() -> float:
             return round(prior_wall + (time.monotonic() - run_start_mono), 4)
+
+        def _remaining_wall() -> float:
+            return run_deadline_mono - time.monotonic()
 
         def _check_timeout() -> None:
             if _elapsed_wall() > self.freeze_cfg.budgets.max_wall_time_per_run_sec:
@@ -321,6 +327,7 @@ class RunStateMachine:
 
                 g2_dec_resumed: Gate2Decision = gate2_outcome["decision"]
                 if g2_dec_resumed == Gate2Decision.APPROVED:
+                    _check_timeout()
                     self.db.update_candidate_disposition(
                         chosen_cand.candidate_id,
                         gate2_decision=Gate2Decision.APPROVED.value,
@@ -538,10 +545,17 @@ class RunStateMachine:
                         patch_text, patch_sha = extract_candidate_patch(ws, base_sha=base_sha)
                         pre_state = snapshot_workdir_state(ws)
 
+                        rem_sec = _remaining_wall()
+                        if rem_sec <= 0:
+                            raise WallClockTimeoutError(
+                                f"Run {run_id} exceeded max_wall_time_per_run_sec="
+                                f"{self.freeze_cfg.budgets.max_wall_time_per_run_sec}"
+                            )
                         g1_res = self.gate1_runner.run(
                             ws,
                             Path(task.gate1_profile_path),
-                            step_timeout_sec=self.freeze_cfg.budgets.max_wall_time_per_run_sec,
+                            step_timeout_sec=rem_sec,
+                            run_deadline_monotonic=run_deadline_mono,
                             base_sha=base_sha,
                         )
                         if g1_res.oom_killed:
@@ -554,6 +568,7 @@ class RunStateMachine:
                                 AgentVerdict.TIMEOUT,
                                 reason=f"Gate 1 step timed out on {slot}",
                             )
+                        _check_timeout()
 
                         # R3: Fail candidate if workdir changed during/after Gate 1 execution
                         if g1_res.passed:
@@ -707,6 +722,7 @@ class RunStateMachine:
 
                 # Arms without cloud review (G1, G3) finish here
                 if not arm.uses_cloud:
+                    _check_timeout()
                     self.db.update_candidate_disposition(
                         chosen_cand.candidate_id,
                         disposition=CandidateDisposition.SELECTED_FINAL.value,
@@ -800,6 +816,7 @@ class RunStateMachine:
 
                 g2_dec: Gate2Decision = gate2_outcome["decision"]
                 if g2_dec == Gate2Decision.APPROVED:
+                    _check_timeout()
                     self.db.update_candidate_disposition(
                         chosen_cand.candidate_id,
                         gate2_decision=Gate2Decision.APPROVED.value,
