@@ -18,6 +18,7 @@ from orchestrator.cloud_review_client import (
     CloudReviewClient,
     GitHubCLITransport,
     PublishedBranchInfo,
+    RemoteComment,
     ReviewFormatError,
     load_reviewer_allowlist,
     parse_structured_review_yaml,
@@ -31,6 +32,7 @@ from orchestrator.llm_client import GenerationRequest, GenerationResponse, MockL
 from orchestrator.models import (
     AgentVerdict,
     Arm,
+    CandidateDisposition,
     CandidateRecord,
     Gate2Decision,
     RunRecord,
@@ -102,6 +104,7 @@ def _make_review_yaml(
     confidence: str = "high",
     evidence: Any = None,
     findings: list[dict[str, Any]] | None = None,
+    token_usage: dict[str, int] | None = None,
 ) -> str:
     payload: dict[str, Any] = {
         "schema_version": "v1",
@@ -115,6 +118,8 @@ def _make_review_yaml(
     }
     if evidence is not None:
         payload["evidence"] = evidence
+    if token_usage is not None:
+        payload["token_usage"] = token_usage
     dumped = yaml.safe_dump(payload, sort_keys=False)
     return f"Review summary:\n\n```yaml\n{dumped}```\n"
 
@@ -592,10 +597,17 @@ class TestGate2ReceivePath(unittest.TestCase):
         self.assertEqual(res.agent_verdict, AgentVerdict.CLAIMED_VERIFIED.value)
         cand = self.db.list_candidates_for_run("run-e")[-1]
         reviews = self.db.list_cloud_reviews(cand.candidate_id)
-        self.assertEqual(len(reviews), 1)
-        self.assertEqual(reviews[0].remote_comment_id, authorized_comment_id["id"])
-        self.assertEqual(reviews[0].reviewer_model_id, "claude-reviewer")
-        self.assertEqual(gh.format_repair_count(), 0)
+        # Untrusted login is ignored (no record); allowlisted mismatch is recorded with
+        # is_hash_valid=0 and routed to format repair; final valid APPROVE is accepted.
+        self.assertEqual(len(reviews), 2)
+        invalid_reviews = [r for r in reviews if r.is_hash_valid == 0]
+        valid_reviews = [r for r in reviews if r.is_hash_valid == 1]
+        self.assertEqual(len(invalid_reviews), 1)
+        self.assertEqual(invalid_reviews[0].reviewer_model_id, "claude-reviewer")
+        self.assertEqual(len(valid_reviews), 1)
+        self.assertEqual(valid_reviews[0].remote_comment_id, authorized_comment_id["id"])
+        self.assertEqual(valid_reviews[0].reviewer_model_id, "claude-reviewer")
+        self.assertEqual(gh.format_repair_count(), 1)
 
     def test_f_poll_sleep_uses_configured_interval_without_clamping(self) -> None:
         """(f) time.sleep is called with configured poll_interval_sec (15.0, not clamped to 1.0)."""
@@ -727,6 +739,181 @@ class TestGate2ReceivePath(unittest.TestCase):
         allowlist = load_reviewer_allowlist(ALLOWLIST_FILE)
         self.assertIsInstance(allowlist, dict)
         self.assertIn("gemini-task-agent", allowlist)
+
+    def test_adv3_model_id_one_char_mismatch_routes_to_format_repair_and_persists(
+        self,
+    ) -> None:
+        """ADV-3: allowlisted login with 1-char model_id mismatch persists raw/DB and returns format_error."""
+        self._enqueue_g2_run("run-adv3-eval")
+        cand = CandidateRecord(
+            candidate_id="cand-run-adv3-eval-i1-s1",
+            run_id="run-adv3-eval",
+            iteration_no=1,
+            worker_slot="qwen4-slot-1",
+            patch_path="patches/cand-run-adv3-eval-i1-s1.patch",
+            patch_sha256="b" * 64,
+            gate1_passed=1,
+            gate1_duration_sec=0.1,
+            gate1_peak_rss_mib=12.0,
+            gate2_decision=Gate2Decision.PENDING.value,
+            disposition=CandidateDisposition.PENDING_GATE2.value,
+            rejection_reason=None,
+            created_at=utc_now_iso(),
+        )
+        self.db.insert_candidate(cand)
+
+        transport = _ReceivePathGitHubCLITransport("example-org/isolated-review")
+        cloud_client = CloudReviewClient(
+            self.db,
+            transport,
+            self.sync.ledger_repo_dir,
+            reviewer_allowlist={"claude-reviewer-bot": "claude-reviewer"},
+        )
+        raw_body = _make_review_yaml(
+            candidate_id=cand.candidate_id,
+            patch_sha=cand.patch_sha256,
+            reviewer_model_id="claude-reviewe",  # 1-char mismatch
+            decision="APPROVE",
+            token_usage={"prompt_tokens": 500, "completion_tokens": 120},
+        )
+        comment = RemoteComment(
+            comment_id="IC_mismatch_1",
+            author="claude-reviewer-bot",
+            body=raw_body,
+            created_at=utc_now_iso(),
+        )
+
+        outcome = cloud_client.evaluate_review_comment(
+            run_id="run-adv3-eval",
+            candidate=cand,
+            comment=comment,
+            wait_time_sec=1.25,
+        )
+
+        self.assertTrue(outcome.is_authorized)
+        self.assertTrue(outcome.is_model_mismatch)
+        self.assertFalse(outcome.is_hash_valid)
+        self.assertEqual(outcome.gate2_decision, Gate2Decision.ERROR)
+        self.assertIsNotNone(outcome.format_error)
+        self.assertIn("claude-reviewe", outcome.format_error or "")
+        self.assertIn("claude-reviewer", outcome.format_error or "")
+        self.assertIsNotNone(outcome.review_record)
+
+        reviews = self.db.list_cloud_reviews(cand.candidate_id)
+        self.assertEqual(len(reviews), 1)
+        self.assertEqual(reviews[0].reviewer_model_id, "claude-reviewer")
+        self.assertEqual(reviews[0].is_hash_valid, 0)
+        self.assertEqual(reviews[0].remote_comment_id, "IC_mismatch_1")
+
+        raw_path = self.sync.ledger_repo_dir / reviews[0].raw_review_path
+        self.assertTrue(raw_path.is_file())
+        self.assertEqual(raw_path.read_text(encoding="utf-8"), raw_body)
+
+    def test_adv3_state_machine_posts_format_repair_on_model_id_mismatch(self) -> None:
+        """ADV-3: 1-char model_id mismatch triggers 1 format repair via state machine and does not mix tokens."""
+        state = {"mismatch_sent": False, "valid_sent": False}
+        mismatch_body_holder: dict[str, str] = {}
+
+        def _on_list_comments(gh: _FakeGHCLI, pr_id: str, cand: CandidateRecord) -> None:
+            if not state["mismatch_sent"]:
+                mismatch_body = _make_review_yaml(
+                    candidate_id=cand.candidate_id,
+                    patch_sha=cand.patch_sha256,
+                    reviewer_model_id="claude-reviewe",  # 1-char mismatch
+                    decision="APPROVE",
+                    token_usage={"prompt_tokens": 999, "completion_tokens": 888},
+                )
+                mismatch_body_holder["body"] = mismatch_body
+                gh.add_comment(pr_id, "claude-reviewer-bot", mismatch_body)
+                state["mismatch_sent"] = True
+            elif gh.format_repair_count() >= 1 and not state["valid_sent"]:
+                gh.add_comment(
+                    pr_id,
+                    "claude-reviewer-bot",
+                    _make_review_yaml(
+                        candidate_id=cand.candidate_id,
+                        patch_sha=cand.patch_sha256,
+                        reviewer_model_id="claude-reviewer",
+                        decision="APPROVE",
+                        token_usage={"prompt_tokens": 120, "completion_tokens": 30},
+                    ),
+                )
+                state["valid_sent"] = True
+
+        res, gh, _ = self._run_hookless_g2(
+            run_id="run-adv3-sm",
+            orch_login="orch-bot",
+            allowlist={"claude-reviewer-bot": "claude-reviewer"},
+            on_list_comments=_on_list_comments,
+        )
+
+        self.assertEqual(res.agent_verdict, AgentVerdict.CLAIMED_VERIFIED.value)
+        self.assertEqual(gh.format_repair_count(), 1)
+        repair_bodies = [
+            b for b in gh.posted_bodies if "Review Format Repair Request" in b
+        ]
+        self.assertEqual(len(repair_bodies), 1)
+        self.assertIn("claude-reviewe", repair_bodies[0])
+        self.assertIn("claude-reviewer", repair_bodies[0])
+
+        # Mismatched reply tokens (999/888) must not be mixed into run metrics
+        self.assertEqual(res.cloud_prompt_tokens, 120)
+        self.assertEqual(res.cloud_completion_tokens, 30)
+
+        cand = self.db.list_candidates_for_run("run-adv3-sm")[-1]
+        reviews = self.db.list_cloud_reviews(cand.candidate_id)
+        self.assertEqual(len(reviews), 2)
+        invalid_reviews = [r for r in reviews if r.is_hash_valid == 0]
+        valid_reviews = [r for r in reviews if r.is_hash_valid == 1]
+        self.assertEqual(len(invalid_reviews), 1)
+        self.assertEqual(invalid_reviews[0].reviewer_model_id, "claude-reviewer")
+        invalid_raw_path = self.sync.ledger_repo_dir / invalid_reviews[0].raw_review_path
+        self.assertTrue(invalid_raw_path.is_file())
+        self.assertEqual(
+            invalid_raw_path.read_text(encoding="utf-8"),
+            mismatch_body_holder["body"],
+        )
+        self.assertEqual(len(valid_reviews), 1)
+        self.assertEqual(valid_reviews[0].reviewer_model_id, "claude-reviewer")
+
+    def test_adv3_review_request_body_includes_expected_reviewer_model_id(self) -> None:
+        """ADV-3: post_review_request body specifies expected reviewer_model_id; matching APPROVE unchanged."""
+        state = {"injected": False}
+
+        def _on_list_comments(gh: _FakeGHCLI, pr_id: str, cand: CandidateRecord) -> None:
+            if not state["injected"]:
+                gh.add_comment(
+                    pr_id,
+                    "claude-reviewer-bot",
+                    _make_review_yaml(
+                        candidate_id=cand.candidate_id,
+                        patch_sha=cand.patch_sha256,
+                        reviewer_model_id="claude-reviewer",
+                        decision="APPROVE",
+                    ),
+                )
+                state["injected"] = True
+
+        res, gh, _ = self._run_hookless_g2(
+            run_id="run-adv3-req",
+            orch_login="orch-bot",
+            allowlist={"claude-reviewer-bot": "claude-reviewer"},
+            on_list_comments=_on_list_comments,
+        )
+
+        self.assertEqual(res.agent_verdict, AgentVerdict.CLAIMED_VERIFIED.value)
+        self.assertEqual(gh.format_repair_count(), 0)
+        request_bodies = [b for b in gh.posted_bodies if "Cloud Review Request" in b]
+        self.assertEqual(len(request_bodies), 1)
+        self.assertIn("reviewer_model_id", request_bodies[0])
+        self.assertIn("claude-reviewer-bot", request_bodies[0])
+        self.assertIn("claude-reviewer", request_bodies[0])
+
+        cand = self.db.list_candidates_for_run("run-adv3-req")[-1]
+        reviews = self.db.list_cloud_reviews(cand.candidate_id)
+        self.assertEqual(len(reviews), 1)
+        self.assertEqual(reviews[0].is_hash_valid, 1)
+        self.assertEqual(reviews[0].reviewer_model_id, "claude-reviewer")
 
 
 if __name__ == "__main__":

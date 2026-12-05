@@ -87,6 +87,7 @@ class ReviewEvaluationOutcome:
     feedback_summary: str = ""
     evidence_ref: str | None = None
     is_authorized: bool = True
+    is_model_mismatch: bool = False
 
 
 def _has_forbidden_strict_chars(value: str) -> bool:
@@ -813,6 +814,15 @@ class CloudReviewClient:
     def is_authorized_reviewer(self, author: str) -> bool:
         return author in self.reviewer_allowlist
 
+    def _format_expected_reviewer_model_ids(self) -> str:
+        if not self.reviewer_allowlist:
+            return ""
+        pairs = ", ".join(
+            f"`{login}` -> `{model_id}`"
+            for login, model_id in self.reviewer_allowlist.items()
+        )
+        return f"- Expected `reviewer_model_id` by reviewer login: {pairs}\n"
+
     def get_published_branch_info(
         self, run_id: str, candidate_id: str
     ) -> PublishedBranchInfo | None:
@@ -1041,6 +1051,8 @@ class CloudReviewClient:
         if eff_pr_diff_sha:
             commit_lines += f"- `pr_diff_sha256`: `{eff_pr_diff_sha}`\n"
 
+        expected_reviewer_line = self._format_expected_reviewer_model_ids()
+
         def _create(idem_key: str) -> str:
             body = embed_idem_marker(
                 (
@@ -1049,6 +1061,7 @@ class CloudReviewClient:
                     f"conforming to `schema_version: \"v1\"`.\n\n"
                     f"- `target_candidate_id`: `{candidate.candidate_id}`\n"
                     f"- `target_patch_sha256`: `{candidate.patch_sha256}`\n"
+                    f"{expected_reviewer_line}"
                     f"{commit_lines}\n"
                     f"```diff\n{patch_text}\n```\n"
                 ),
@@ -1075,6 +1088,7 @@ class CloudReviewClient:
         error_detail: str,
     ) -> str:
         target_ref = f"{candidate.candidate_id}:{candidate.patch_sha256[:12]}:repair-{attempt_no}"
+        expected_reviewer_line = self._format_expected_reviewer_model_ids()
 
         def _create(idem_key: str) -> str:
             body = embed_idem_marker(
@@ -1084,6 +1098,7 @@ class CloudReviewClient:
                     f"Please reply with valid `schema_version: \"v1\"` YAML including:\n"
                     f"- `target_candidate_id: \"{candidate.candidate_id}\"`\n"
                     f"- `target_patch_sha256: \"{candidate.patch_sha256}\"`\n"
+                    f"{expected_reviewer_line}"
                     f"- `decision`: `APPROVE` | `REQUEST_CHANGES` | `REFUTE_HYPOTHESIS`\n"
                 ),
                 idem_key,
@@ -1127,23 +1142,42 @@ class CloudReviewClient:
                 feedback_summary=f"Malformed reviewer YAML: {exc}",
             )
 
-        if parsed.reviewer_model_id != expected_model_id:
-            return ReviewEvaluationOutcome(
-                gate2_decision=Gate2Decision.ERROR,
-                is_hash_valid=False,
-                is_authorized=False,
-                parsed_review=parsed,
-                feedback_summary=(
-                    f"Reviewer model mismatch for login {comment.author!r}: "
-                    f"reported {parsed.reviewer_model_id!r} != allowlist {expected_model_id!r}"
-                ),
-            )
-
         review_id = f"rev-{uuid.uuid4().hex[:12]}"
         reviews_dir = self.ledger_repo_dir / "reviews"
         reviews_dir.mkdir(parents=True, exist_ok=True)
         raw_rel = f"reviews/{review_id}.md"
         (self.ledger_repo_dir / raw_rel).write_text(comment.body, encoding="utf-8")
+
+        if parsed.reviewer_model_id != expected_model_id:
+            record = CloudReviewRecord(
+                review_id=review_id,
+                run_id=run_id,
+                candidate_id=candidate.candidate_id,
+                reviewed_patch_sha256=parsed.target_patch_sha256,
+                reviewer_model_id=expected_model_id,
+                decision=parsed.decision,
+                confidence=parsed.confidence,
+                remote_comment_id=comment.comment_id,
+                raw_review_path=raw_rel,
+                wait_time_sec=round(wait_time_sec, 4),
+                is_hash_valid=0,
+                created_at=utc_now_iso(),
+            )
+            self.db.insert_cloud_review(record)
+            mismatch_detail = (
+                f"Reviewer model mismatch for login {comment.author!r}: "
+                f"reported {parsed.reviewer_model_id!r} != expected {expected_model_id!r}"
+            )
+            return ReviewEvaluationOutcome(
+                gate2_decision=Gate2Decision.ERROR,
+                is_hash_valid=False,
+                review_record=record,
+                parsed_review=parsed,
+                format_error=mismatch_detail,
+                feedback_summary=mismatch_detail,
+                is_authorized=True,
+                is_model_mismatch=True,
+            )
 
         # Strict candidate_id + patch SHA-256 verification (DESIGN.md 6.2, AT-11, CG-04)
         is_candidate_valid = parsed.target_candidate_id == candidate.candidate_id

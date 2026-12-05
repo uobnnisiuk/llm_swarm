@@ -1034,7 +1034,11 @@ class RunStateMachine:
                 )
                 if not outcome.is_authorized:
                     continue
-                if outcome.parsed_review and outcome.parsed_review.token_usage_available:
+                if (
+                    not outcome.is_model_mismatch
+                    and outcome.parsed_review
+                    and outcome.parsed_review.token_usage_available
+                ):
                     metrics["cloud_prompt_tokens"] = _add_optional_tokens(
                         metrics["cloud_prompt_tokens"], outcome.parsed_review.prompt_tokens
                     )
