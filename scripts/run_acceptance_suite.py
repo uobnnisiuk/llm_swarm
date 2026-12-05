@@ -2,10 +2,12 @@
 """Run all Agy-executable acceptance tests and archive timestamped evidence logs.
 
 Saves logs to ledger_repo/audit/acceptance/<AT-ID>_<YYYYMMDD>.log per ACCEPTANCE_TESTS.md.
+未実行を含む場合は受入完了とみなさない。スモーク確認は unittest を直接実行すること。
 """
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -116,6 +118,18 @@ AGY_ACCEPTANCE_MATRIX: list[tuple[str, str, list[str]]] = [
 ]
 
 
+_SKIPPED_SUMMARY_RE = re.compile(
+    r"^(?:OK|FAILED)\s*\(.*?\bskipped=(\d+)\b.*?\)\s*$",
+    re.MULTILINE,
+)
+
+
+def _count_skipped(stderr: str) -> int:
+    """Count skipped tests from unittest summary lines in stderr."""
+    matches = _SKIPPED_SUMMARY_RE.findall(stderr)
+    return int(matches[-1]) if matches else 0
+
+
 def main() -> int:
     ACCEPTANCE_DIR.mkdir(parents=True, exist_ok=True)
     date_tag = datetime.now(timezone.utc).strftime("%Y%m%d")
@@ -131,9 +145,15 @@ def main() -> int:
             text=True,
         )
         ts_end = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        status = "PASS" if res.returncode == 0 else "FAIL"
+        skipped = _count_skipped(res.stderr)
         if res.returncode != 0:
+            status = "FAIL"
             all_passed = False
+        elif skipped > 0:
+            status = "NOT_RUN"
+            all_passed = False
+        else:
+            status = "PASS"
 
         log_path = ACCEPTANCE_DIR / f"{at_id}_{date_tag}.log"
         log_content = (
@@ -143,12 +163,16 @@ def main() -> int:
             f"Finished-UTC: {ts_end}\n"
             f"Command: {' '.join(cmd)}\n"
             f"Exit-Code: {res.returncode}\n"
+            f"Skipped: {skipped}\n"
             f"Result: {status}\n"
             f"--- STDOUT ---\n{res.stdout}\n"
             f"--- STDERR ---\n{res.stderr}\n"
         )
         log_path.write_text(log_content, encoding="utf-8")
-        print(f"[{status}] {at_id}: {log_path.relative_to(REPO_ROOT)} (exit={res.returncode})")
+        print(
+            f"[{status}] {at_id}: {log_path.relative_to(REPO_ROOT)} "
+            f"(exit={res.returncode}, skipped={skipped})"
+        )
 
     return 0 if all_passed else 1
 
