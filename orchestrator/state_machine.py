@@ -14,7 +14,16 @@ from typing import Any, Callable
 
 from orchestrator.cloud_review_client import CloudReviewClient, RemoteComment
 from orchestrator.db import SwarmDB, utc_now_iso
-from orchestrator.gate1_runner import Gate1Result, Gate1Runner, extract_candidate_patch
+from orchestrator.gate1_runner import (
+    PROTECTED_PATH_EXIT_CODE,
+    WORKDIR_MISMATCH_EXIT_CODE,
+    Gate1Result,
+    Gate1Runner,
+    compute_error_hash,
+    diff_workdir_states,
+    extract_candidate_patch,
+    snapshot_workdir_state,
+)
 from orchestrator.idempotency import (
     FatalExternalError,
     TransientExternalError,
@@ -209,11 +218,12 @@ class RunStateMachine:
 
                 # Materialize fresh isolated workspace per slot (zero hidden_assets!)
                 slot_workdirs: dict[str, Path] = {}
+                slot_base_shas: dict[str, str] = {}
                 for slot in slot_names:
                     ws = run_workdir_base / f"iter-{iteration_no}" / slot
                     if ws.exists():
                         shutil.rmtree(ws)
-                    materialize_isolated_workspace(snapshot_tar, ws)
+                    slot_base_shas[slot] = materialize_isolated_workspace(snapshot_tar, ws)
                     slot_workdirs[slot] = ws
 
                 # Execute generation (parallel across slots for G3/G4)
@@ -238,6 +248,7 @@ class RunStateMachine:
 
                 # Record local LLM metrics and check for hypothesis refutation
                 refutation_hit: tuple[str, GenerationResponse] | None = None
+                slot_write_errors: dict[str, str] = {}
                 for slot, gres in gen_results:
                     metrics["gpu_occupancy_sec"] += gres.gpu_occupancy_sec
                     metrics["local_prompt_tokens"] += gres.prompt_tokens
@@ -245,7 +256,10 @@ class RunStateMachine:
                     if gres.refute_hypothesis and gres.refutation_evidence:
                         refutation_hit = (slot, gres)
                     else:
-                        _apply_file_edits(slot_workdirs[slot], gres.file_edits)
+                        try:
+                            _apply_file_edits(slot_workdirs[slot], gres.file_edits)
+                        except ValueError as exc:
+                            slot_write_errors[slot] = str(exc)
 
                 if refutation_hit is not None:
                     slot, gres = refutation_hit
@@ -275,23 +289,69 @@ class RunStateMachine:
                 for slot_idx, (slot, _gres) in enumerate(gen_results, start=1):
                     _check_timeout()
                     ws = slot_workdirs[slot]
-                    g1_res = self.gate1_runner.run(
-                        ws,
-                        Path(task.gate1_profile_path),
-                        step_timeout_sec=self.freeze_cfg.budgets.max_wall_time_per_run_sec,
-                    )
-                    if g1_res.oom_killed:
-                        return _finalize(
-                            AgentVerdict.RESOURCE_ABORTED,
-                            reason=f"Gate 1 OOMKill (exit 137) on {slot}: {g1_res.error_summary}",
-                        )
-                    if g1_res.timed_out:
-                        return _finalize(
-                            AgentVerdict.TIMEOUT,
-                            reason=f"Gate 1 step timed out on {slot}",
-                        )
+                    base_sha = slot_base_shas[slot]
 
-                    patch_text, patch_sha = extract_candidate_patch(ws)
+                    if slot in slot_write_errors:
+                        msg = f"[GATE1_FAIL:WRITE_SCOPE_VIOLATION] {slot_write_errors[slot]}"
+                        g1_res = Gate1Result(
+                            passed=False,
+                            exit_code=PROTECTED_PATH_EXIT_CODE,
+                            duration_sec=0.0,
+                            peak_rss_mib=0.0,
+                            failed_step="write_scope_check",
+                            error_hash=compute_error_hash(
+                                "write_scope_check", PROTECTED_PATH_EXIT_CODE, msg, ""
+                            ),
+                            error_summary=msg,
+                        )
+                        patch_text, patch_sha = extract_candidate_patch(ws, base_sha=base_sha)
+                    else:
+                        # R3: Extract candidate patch and snapshot state BEFORE Gate 1 runs
+                        patch_text, patch_sha = extract_candidate_patch(ws, base_sha=base_sha)
+                        pre_state = snapshot_workdir_state(ws)
+
+                        g1_res = self.gate1_runner.run(
+                            ws,
+                            Path(task.gate1_profile_path),
+                            step_timeout_sec=self.freeze_cfg.budgets.max_wall_time_per_run_sec,
+                            base_sha=base_sha,
+                        )
+                        if g1_res.oom_killed:
+                            return _finalize(
+                                AgentVerdict.RESOURCE_ABORTED,
+                                reason=f"Gate 1 OOMKill (exit 137) on {slot}: {g1_res.error_summary}",
+                            )
+                        if g1_res.timed_out:
+                            return _finalize(
+                                AgentVerdict.TIMEOUT,
+                                reason=f"Gate 1 step timed out on {slot}",
+                            )
+
+                        # R3: Fail candidate if workdir changed during/after Gate 1 execution
+                        if g1_res.passed:
+                            post_state = snapshot_workdir_state(ws)
+                            changed_paths = diff_workdir_states(pre_state, post_state)
+                            if changed_paths:
+                                msg = (
+                                    "[GATE1_FAIL:WORKDIR_STATE_MISMATCH] "
+                                    f"workdir changed after Gate 1 execution: {','.join(changed_paths[:20])}"
+                                )
+                                g1_res = Gate1Result(
+                                    passed=False,
+                                    exit_code=WORKDIR_MISMATCH_EXIT_CODE,
+                                    duration_sec=g1_res.duration_sec,
+                                    peak_rss_mib=g1_res.peak_rss_mib,
+                                    failed_step="patch_consistency_check",
+                                    error_hash=compute_error_hash(
+                                        "patch_consistency_check",
+                                        WORKDIR_MISMATCH_EXIT_CODE,
+                                        msg,
+                                        "",
+                                    ),
+                                    error_summary=msg,
+                                    step_logs=g1_res.step_logs,
+                                )
+
                     cand_id = f"cand-{run_id}-i{iteration_no}-s{slot_idx}"
                     patch_rel = f"patches/{cand_id}.patch"
                     patch_abs = self.sync.ledger_repo_dir / patch_rel
@@ -677,9 +737,32 @@ class RunStateMachine:
 
 def _apply_file_edits(workdir: Path, file_edits: dict[str, str]) -> None:
     base = workdir.resolve()
+    allowed_dir = base / "src"
+    if allowed_dir.is_symlink():
+        raise ValueError("Refusing edit: allowed write root 'src' is a symbolic link")
+    allowed_root = allowed_dir.resolve()
+    if base not in allowed_root.parents:
+        raise ValueError("Refusing edit: allowed write root 'src' escapes workdir")
+
+    validated_targets: list[tuple[Path, str]] = []
     for rel_path, content in file_edits.items():
-        target = (base / rel_path).resolve()
-        if base not in target.parents:
-            raise ValueError(f"Refusing path traversal edit outside workdir: {rel_path!r}")
+        if not rel_path or "\\" in rel_path:
+            raise ValueError(f"Refusing edit outside allowed write scope (src/): {rel_path!r}")
+        rel = Path(rel_path)
+        if rel.is_absolute() or ".." in rel.parts or len(rel.parts) < 2 or rel.parts[0] != "src":
+            raise ValueError(f"Refusing edit outside allowed write scope (src/): {rel_path!r}")
+
+        cur = base
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"Refusing edit through symbolic link: {rel_path!r}")
+
+        target = (base / rel).resolve()
+        if allowed_root not in target.parents:
+            raise ValueError(f"Refusing edit outside allowed write scope (src/): {rel_path!r}")
+        validated_targets.append((target, content))
+
+    for target, content in validated_targets:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")

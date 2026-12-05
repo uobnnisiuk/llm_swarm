@@ -270,27 +270,34 @@ class IndependentEvaluator:
                     hidden_passed = 1
 
                 # 2. Run full CI harness steps
-                all_ci_ok = True
-                for step in profile.get("steps") or []:
-                    s_env = dict(base_env)
-                    for k, v in (step.get("env") or {}).items():
-                        s_env[str(k)] = str(v)
-                    s_res = self.backend.run_command(
-                        workdir=ws,
-                        command=str(step["command"]),
-                        env=s_env,
-                        memory_limit_gib=mem_gib,
-                        network=network,
-                        nuget_cache_dir=self.nuget_cache_dir,
-                    )
-                    log_lines.append(
-                        f"ci_step[{step['name']}]: exit={s_res.exit_code} dur={s_res.duration_sec}s"
-                    )
-                    if s_res.exit_code != 0:
-                        all_ci_ok = False
-                        if not hidden_cmd:
-                            hidden_passed = 0
-                        break
+                steps = profile.get("steps")
+                if not isinstance(steps, list) or len(steps) == 0:
+                    all_ci_ok = False
+                    if not hidden_cmd:
+                        hidden_passed = 0
+                    log_lines.append("ci_steps: FAIL (empty steps in CI profile)")
+                else:
+                    all_ci_ok = True
+                    for step in steps:
+                        s_env = dict(base_env)
+                        for k, v in (step.get("env") or {}).items():
+                            s_env[str(k)] = str(v)
+                        s_res = self.backend.run_command(
+                            workdir=ws,
+                            command=str(step["command"]),
+                            env=s_env,
+                            memory_limit_gib=mem_gib,
+                            network=network,
+                            nuget_cache_dir=self.nuget_cache_dir,
+                        )
+                        log_lines.append(
+                            f"ci_step[{step['name']}]: exit={s_res.exit_code} dur={s_res.duration_sec}s"
+                        )
+                        if s_res.exit_code != 0:
+                            all_ci_ok = False
+                            if not hidden_cmd:
+                                hidden_passed = 0
+                            break
                 ci_passed = 1 if all_ci_ok else 0
         finally:
             # AT-03: Ephemeral evaluation workspace MUST be completely deleted immediately

@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# Protected Path Checker (modified + staged + untracked files)
-# Reference: DESIGN.md Section 5.1, ACCEPTANCE_TESTS.md AT-04
+# Protected Path Checker (committed + modified + staged + untracked + ignored + symlinks + nested build configs)
+# Reference: DESIGN.md Section 5.1, ACCEPTANCE_TESTS.md AT-04, CG-03 R1
 set -euo pipefail
 
-if [[ $# -ne 2 ]]; then
-  echo "Usage: $0 <workdir> <protected_paths_file>" >&2
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+  echo "Usage: $0 <workdir> <protected_paths_file> [trusted_base_sha]" >&2
   exit 2
 fi
 
 WORKDIR="$1"
 PROTECTED_LIST="$2"
+TRUSTED_BASE="${3:-}"
 
 if [[ ! -d "$WORKDIR" ]]; then
   echo "[GATE1_FAIL:INVALID_WORKDIR] workdir=$WORKDIR" >&2
@@ -23,16 +24,55 @@ fi
 
 cd "$WORKDIR"
 
-# 1. Collect all modified, staged, and untracked (newly added) file paths
+# 0. Resolve trusted base commit (explicit arg or single root commit of isolated snapshot)
+if [[ -n "$TRUSTED_BASE" ]]; then
+  if ! BASE_REF=$(git rev-parse --verify "${TRUSTED_BASE}^{commit}" 2>/dev/null); then
+    echo "[GATE1_FAIL:PROTECTED_PATH_TOUCHED] pattern=__INVALID_TRUSTED_BASE__ matched=$TRUSTED_BASE" >&2
+    exit 10
+  fi
+else
+  ROOT_COMMITS=$(git rev-list --max-parents=0 HEAD 2>/dev/null || true)
+  ROOT_COUNT=$(printf '%s\n' "$ROOT_COMMITS" | sed '/^$/d' | wc -l | tr -d ' ')
+  if [[ "$ROOT_COUNT" -ne 1 ]]; then
+    echo "[GATE1_FAIL:PROTECTED_PATH_TOUCHED] pattern=__INVALID_TRUSTED_BASE__ matched=root_commits:$ROOT_COUNT" >&2
+    exit 10
+  fi
+  BASE_REF=$(printf '%s\n' "$ROOT_COMMITS" | sed '/^$/d')
+fi
+
+# 1. Reject any symbolic link in the working tree (excluding .git)
+SYMLINKS=$(find . -path ./.git -prune -o -type l -print | sed 's|^\./||' | sort -u)
+if [[ -n "$SYMLINKS" ]]; then
+  MATCHED=$(printf '%s\n' "$SYMLINKS" | tr '\n' ',' | sed 's/,$//')
+  echo "[GATE1_FAIL:PROTECTED_PATH_TOUCHED] pattern=__SYMLINK__ matched=$MATCHED" >&2
+  exit 10
+fi
+
+# 2. Collect all committed, modified, staged, untracked, and ignored file paths relative to trusted base
 ALL_TOUCHED=$(
   {
-    git diff --name-only HEAD
-    git diff --cached --name-only
-    git ls-files --others --exclude-standard
-  } | sort -u
+    git -c core.quotepath=false diff --no-renames --name-only "$BASE_REF"
+    git -c core.quotepath=false diff --no-renames --cached --name-only "$BASE_REF"
+    git -c core.quotepath=false diff --no-renames --name-only "$BASE_REF" HEAD
+    git -c core.quotepath=false log --name-only --pretty=format: "${BASE_REF}..HEAD"
+    git -c core.quotepath=false ls-files --others
+  } | sed '/^$/d' | sort -u
 )
 
-# 2. Match against protected path extended regular expressions
+# 3. Mechanically reject nested build config files regardless of protected_paths_file
+BUILTIN_BUILD_PATTERNS=(
+  '(^|/)Directory\.Build\.(props|targets)$'
+  '\.(props|targets)$'
+)
+for bpat in "${BUILTIN_BUILD_PATTERNS[@]}"; do
+  if [[ -n "$ALL_TOUCHED" ]] && printf '%s\n' "$ALL_TOUCHED" | grep -Eiq "$bpat"; then
+    MATCHED=$(printf '%s\n' "$ALL_TOUCHED" | grep -Ei "$bpat" | tr '\n' ',' | sed 's/,$//')
+    echo "[GATE1_FAIL:PROTECTED_PATH_TOUCHED] pattern=$bpat matched=$MATCHED" >&2
+    exit 10
+  fi
+done
+
+# 4. Match against protected path extended regular expressions
 while IFS= read -r pattern || [[ -n "$pattern" ]]; do
   # Trim CR if present
   pattern="${pattern%$'\r'}"
