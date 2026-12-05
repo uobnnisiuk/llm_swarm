@@ -1,4 +1,4 @@
-"""CLI entrypoint for Swarm Phase 1 Orchestrator (init-db, reconcile, status, run)."""
+"""CLI entrypoint for Swarm Phase 1 Orchestrator (init-db, reconcile, status, run, evaluate, rubric)."""
 
 from __future__ import annotations
 
@@ -14,9 +14,17 @@ from orchestrator.config import (
     load_node_paths,
 )
 from orchestrator.db import SwarmDB
-from orchestrator.execution_backend import create_execution_backend
+from orchestrator.evaluator import (
+    EvaluationError,
+    IndependentEvaluator,
+    export_blind_rubric_sheet,
+    import_blind_rubric_scores,
+    record_rubric_scores,
+)
+from orchestrator.execution_backend import LocalSubprocessBackend, create_execution_backend
 from orchestrator.gate1_runner import Gate1Runner
 from orchestrator.llm_client import StrataHTTPClient
+from orchestrator.models import RunState
 from orchestrator.scheduler import ExperimentScheduler, reconcile_on_startup
 from orchestrator.state_machine import RunStateMachine
 from orchestrator.sync_backup import LedgerIntegrityError, LedgerSyncBackup
@@ -33,6 +41,59 @@ def cli_main(argv: list[str] | None = None) -> int:
     sub.add_parser("status", help="Print JSON summary of runs")
     run_p = sub.add_parser("run", help="Reconcile and execute all queued runs")
     run_p.add_argument("--task-id", action="append", default=[], help="Optional task IDs to enqueue")
+
+    eval_p = sub.add_parser(
+        "evaluate",
+        help="Run IndependentEvaluator on COMPLETED_AGENT_PHASE runs",
+    )
+    eval_p.add_argument(
+        "--run-id",
+        action="append",
+        default=[],
+        help="Specific run ID(s) to evaluate (defaults to all COMPLETED_AGENT_PHASE runs)",
+    )
+    eval_p.add_argument(
+        "--backend",
+        choices=["config", "local-subprocess"],
+        default="config",
+        help="Execution backend for independent evaluation (default: config)",
+    )
+    eval_p.add_argument(
+        "--eval-temp-root",
+        type=Path,
+        default=None,
+        help="Optional root directory for ephemeral evaluation workspaces",
+    )
+    eval_p.add_argument(
+        "--export-blind-sheet",
+        type=Path,
+        default=None,
+        help="Optional output path to export blind rubric sheet after evaluation",
+    )
+    eval_p.add_argument(
+        "--blind-key-output",
+        type=Path,
+        default=None,
+        help="Optional separate path for the sealed blind_id mapping key",
+    )
+
+    exp_rubric_p = sub.add_parser(
+        "export-rubric",
+        help="Export anonymized blind rubric sheet (and separate sealed mapping key)",
+    )
+    exp_rubric_p.add_argument("--output", type=Path, required=True)
+    exp_rubric_p.add_argument("--key-output", type=Path, default=None)
+
+    rec_rubric_p = sub.add_parser(
+        "record-rubric",
+        help="Collect blind rubric scores from a scored sheet or for a single candidate",
+    )
+    rec_rubric_p.add_argument("--scored-sheet", type=Path, default=None)
+    rec_rubric_p.add_argument("--key-file", type=Path, default=None)
+    rec_rubric_p.add_argument("--candidate-id", default=None)
+    rec_rubric_p.add_argument("--spec-coverage", type=int, default=None)
+    rec_rubric_p.add_argument("--minimality", type=int, default=None)
+    rec_rubric_p.add_argument("--root-cause", type=int, default=None)
 
     args = parser.parse_args(argv)
     freeze_cfg = load_experiment_freeze(args.freeze_config)
@@ -150,9 +211,121 @@ def cli_main(argv: list[str] | None = None) -> int:
                 )
             )
             return 0
+
+        if args.command == "evaluate":
+            db.initialize()
+            sync.ensure_ledger_repo()
+            mode_key = (
+                "compute_plane_mode_a"
+                if freeze_cfg.execution_mode.value == "MODE_A_EVO"
+                else "compute_plane_mode_b"
+            )
+            compute_cfg = node_paths[mode_key]
+            if args.backend == "local-subprocess":
+                backend = LocalSubprocessBackend(mode_name=freeze_cfg.execution_mode.value)
+            else:
+                backend = create_execution_backend(
+                    freeze_cfg.execution_mode, node_paths, freeze_cfg.budgets
+                )
+            evaluator = IndependentEvaluator(
+                db=db,
+                sync_backup=sync,
+                backend=backend,
+                snapshots_dir=Path(compute_cfg["snapshots_dir"]),
+                nuget_cache_dir=Path(compute_cfg["nuget_cache_dir"])
+                if compute_cfg.get("nuget_cache_dir")
+                else None,
+                eval_temp_root=args.eval_temp_root,
+            )
+            target_run_ids = (
+                list(args.run_id)
+                if args.run_id
+                else [
+                    r.run_id
+                    for r in db.list_runs(state=RunState.COMPLETED_AGENT_PHASE.value)
+                ]
+            )
+            evaluated_candidates: list[str] = []
+            for rid in target_run_ids:
+                recs = evaluator.evaluate_run(rid)
+                evaluated_candidates.extend(r.candidate_id for r in recs)
+
+            payload: dict[str, object] = {
+                "evaluated_runs": target_run_ids,
+                "evaluated_candidates": evaluated_candidates,
+                "swept_stale_temp_dirs": [str(p) for p in evaluator.swept_stale_temp_dirs],
+            }
+            if args.export_blind_sheet is not None:
+                items = export_blind_rubric_sheet(
+                    db,
+                    args.export_blind_sheet,
+                    key_output_json=args.blind_key_output,
+                )
+                payload["blind_sheet_path"] = str(args.export_blind_sheet)
+                payload["blind_sheet_count"] = len(items)
+            print(json.dumps(payload, indent=2))
+            return 0
+
+        if args.command == "export-rubric":
+            db.initialize()
+            items = export_blind_rubric_sheet(
+                db,
+                args.output,
+                key_output_json=args.key_output,
+            )
+            print(
+                json.dumps(
+                    {
+                        "exported_count": len(items),
+                        "output": str(args.output),
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+
+        if args.command == "record-rubric":
+            db.initialize()
+            if args.scored_sheet is not None:
+                if args.key_file is None:
+                    print(
+                        "ERROR: --key-file is required when using --scored-sheet",
+                        file=sys.stderr,
+                    )
+                    return 2
+                recorded = import_blind_rubric_scores(db, args.scored_sheet, args.key_file)
+                print(json.dumps({"recorded_count": recorded}, indent=2))
+                return 0
+            if (
+                args.candidate_id is not None
+                and args.spec_coverage is not None
+                and args.minimality is not None
+                and args.root_cause is not None
+            ):
+                record_rubric_scores(
+                    db,
+                    args.candidate_id,
+                    spec_coverage_score=args.spec_coverage,
+                    minimality_score=args.minimality,
+                    root_cause_score=args.root_cause,
+                )
+                print(json.dumps({"recorded_count": 1, "candidate_id": args.candidate_id}, indent=2))
+                return 0
+            print(
+                "ERROR: provide either (--scored-sheet and --key-file) or "
+                "(--candidate-id, --spec-coverage, --minimality, --root-cause)",
+                file=sys.stderr,
+            )
+            return 2
     except LedgerIntegrityError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 20
+    except EvaluationError as exc:
+        print(
+            f"EVALUATION_ERROR [{exc.status}/{exc.failure_category.value}]: {exc}",
+            file=sys.stderr,
+        )
+        return 21
     finally:
         db.close()
 

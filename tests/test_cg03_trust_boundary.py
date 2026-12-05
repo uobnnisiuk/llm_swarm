@@ -22,7 +22,11 @@ import yaml
 
 from orchestrator.config import load_experiment_freeze
 from orchestrator.db import SwarmDB, utc_now_iso
-from orchestrator.evaluator import IndependentEvaluator
+from orchestrator.evaluator import (
+    EvaluationError,
+    EvaluationFailureCategory,
+    IndependentEvaluator,
+)
 from orchestrator.execution_backend import LocalSubprocessBackend
 from orchestrator.gate1_runner import (
     PROTECTED_PATH_EXIT_CODE,
@@ -297,7 +301,16 @@ class TestCG03TrustBoundary(unittest.TestCase):
             sync = LedgerSyncBackup(self.base / "ledger_r4", db)
             sync.ensure_ledger_repo()
             hidden_dir = self.base / "hidden_r4"
-            hidden_dir.mkdir(parents=True)
+            hidden_overlay = hidden_dir / "overlay" / "tests"
+            hidden_overlay.mkdir(parents=True)
+            (hidden_overlay / "HiddenDummyTests.cs").write_text(
+                "// dummy hidden test asset\n",
+                encoding="utf-8",
+            )
+            (hidden_dir / "eval_config.yaml").write_text(
+                yaml.safe_dump({"hidden_test_command": "grep -q FIXED src/Solver.cs"}),
+                encoding="utf-8",
+            )
             db.upsert_task(
                 TaskRecord(
                     task_id="CG03-01",
@@ -353,10 +366,11 @@ class TestCG03TrustBoundary(unittest.TestCase):
                 backend=LocalSubprocessBackend(),
                 snapshots_dir=self.snapshots_dir,
             )
-            ev_records = evaluator.evaluate_run("run-r4")
-            self.assertEqual(len(ev_records), 1)
-            self.assertEqual(ev_records[0].ci_full_harness_passed, 0)
-            self.assertEqual(ev_records[0].independent_verdict, "FAIL")
+            with self.assertRaises(EvaluationError) as ctx:
+                evaluator.evaluate_run("run-r4")
+            self.assertEqual(ctx.exception.failure_category, EvaluationFailureCategory.CONFIG_ERROR)
+            self.assertIn("steps", str(ctx.exception))
+            self.assertIn("empty", str(ctx.exception).lower())
         finally:
             db.close()
 

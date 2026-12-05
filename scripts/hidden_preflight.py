@@ -10,14 +10,66 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from orchestrator.evaluator import apply_hidden_assets, apply_patch_file
-from orchestrator.execution_backend import ExecutionBackend, LocalSubprocessBackend
+from orchestrator.evaluator import (
+    EvaluationFailureCategory,
+    apply_hidden_assets,
+    apply_patch_file,
+    classify_command_failure,
+    detect_zero_tests_discovered,
+)
+from orchestrator.execution_backend import CommandResult, ExecutionBackend, LocalSubprocessBackend
 from scripts.snapshot_builder import materialize_isolated_workspace
+
+_BUILD_ERROR_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\berror\s+CS\d{4}\b", re.IGNORECASE),
+    re.compile(r"\berror\s+MSB\d{4}\b", re.IGNORECASE),
+    re.compile(r"\bBuild FAILED\b", re.IGNORECASE),
+    re.compile(r"\bCompilation failed\b", re.IGNORECASE),
+    re.compile(r"\bbuild error\b", re.IGNORECASE),
+    re.compile(r"\bSyntaxError:", re.IGNORECASE),
+    re.compile(r"\bIndentationError:", re.IGNORECASE),
+    re.compile(r"\bImportError:", re.IGNORECASE),
+    re.compile(r"\bModuleNotFoundError:", re.IGNORECASE),
+    re.compile(r"\berror\s+TS\d{4}\b", re.IGNORECASE),
+    re.compile(r"\bERROR collecting\b", re.IGNORECASE),
+    re.compile(r"\bFailed to restore\b", re.IGNORECASE),
+)
+
+_EVAL_ERROR_CLASSIFICATIONS = frozenset(
+    {
+        "BUILD_ERROR",
+        "ENVIRONMENT_ERROR",
+        "NO_TESTS_DISCOVERED",
+        "HIDDEN_APPLY_ERROR",
+    }
+)
+
+
+def classify_preflight_unpatched_result(res: CommandResult) -> tuple[str, str]:
+    """Classify unpatched preflight execution so only genuine test failures count as refutations."""
+    zero_reason = detect_zero_tests_discovered(res)
+    if zero_reason is not None:
+        return "NO_TESTS_DISCOVERED", zero_reason
+    if res.exit_code == 0:
+        return "UNEXPECTED_PASS", "exit_code=0"
+
+    cat, reason = classify_command_failure(res)
+    if cat == EvaluationFailureCategory.ENVIRONMENT_FAILURE:
+        return "ENVIRONMENT_ERROR", reason
+
+    combined = f"{res.stdout}\n{res.stderr}"
+    for pat in _BUILD_ERROR_PATTERNS:
+        m = pat.search(combined)
+        if m:
+            return "BUILD_ERROR", f"build/compile error ({m.group(0)})"
+
+    return "TEST_FAILURE", f"test failed with exit_code={res.exit_code}"
 
 
 @dataclass
@@ -29,6 +81,8 @@ class PreflightResult:
     patched_passed_as_expected: bool
     patched_exit_code: int
     detail: str
+    unpatched_classification: str = "UNKNOWN"
+    evaluation_error: bool = False
 
 
 def run_hidden_preflight(
@@ -43,7 +97,7 @@ def run_hidden_preflight(
 ) -> PreflightResult:
     exec_backend = backend or LocalSubprocessBackend()
 
-    # Check 1: Unpatched snapshot + Hidden Test MUST FAIL
+    # Check 1: Unpatched snapshot + Hidden Test MUST FAIL with a genuine test failure
     tmp_unpatched = Path(tempfile.mkdtemp(prefix=f"preflight_unpatched_{task_id}_"))
     try:
         ws1 = tmp_unpatched / "ws"
@@ -57,7 +111,9 @@ def run_hidden_preflight(
                 unpatched_exit_code=-1,
                 patched_passed_as_expected=False,
                 patched_exit_code=-1,
-                detail=f"Failed applying hidden assets to unpatched base: {msg_h1}",
+                detail=f"PREFLIGHT EVALUATION ERROR (HIDDEN_APPLY_ERROR): Failed applying hidden assets to unpatched base: {msg_h1}",
+                unpatched_classification="HIDDEN_APPLY_ERROR",
+                evaluation_error=True,
             )
         res_unpatched = exec_backend.run_command(
             workdir=ws1,
@@ -67,6 +123,25 @@ def run_hidden_preflight(
         )
     finally:
         shutil.rmtree(tmp_unpatched, ignore_errors=False)
+
+    unpatched_cls, unpatched_reason = classify_preflight_unpatched_result(res_unpatched)
+    if unpatched_cls in _EVAL_ERROR_CLASSIFICATIONS:
+        return PreflightResult(
+            task_id=task_id,
+            passed=False,
+            unpatched_failed_as_expected=False,
+            unpatched_exit_code=res_unpatched.exit_code,
+            patched_passed_as_expected=False,
+            patched_exit_code=-1,
+            detail=(
+                f"PREFLIGHT EVALUATION ERROR ({unpatched_cls}): unpatched run failed due to "
+                f"{unpatched_reason}, not a valid test refutation (exit={res_unpatched.exit_code})."
+            ),
+            unpatched_classification=unpatched_cls,
+            evaluation_error=True,
+        )
+
+    unpatched_ok = unpatched_cls == "TEST_FAILURE"
 
     # Check 2: Base snapshot + Known fix patch + Hidden Test MUST PASS
     tmp_patched = Path(tempfile.mkdtemp(prefix=f"preflight_patched_{task_id}_"))
@@ -78,22 +153,26 @@ def run_hidden_preflight(
             return PreflightResult(
                 task_id=task_id,
                 passed=False,
-                unpatched_failed_as_expected=(res_unpatched.exit_code != 0),
+                unpatched_failed_as_expected=unpatched_ok,
                 unpatched_exit_code=res_unpatched.exit_code,
                 patched_passed_as_expected=False,
                 patched_exit_code=-1,
-                detail=f"Failed applying known fix patch: {msg_fix}",
+                detail=f"PREFLIGHT EVALUATION ERROR: Failed applying known fix patch: {msg_fix}",
+                unpatched_classification=unpatched_cls,
+                evaluation_error=True,
             )
         ok_h2, msg_h2 = apply_hidden_assets(ws2, hidden_eval_dir)
         if not ok_h2:
             return PreflightResult(
                 task_id=task_id,
                 passed=False,
-                unpatched_failed_as_expected=(res_unpatched.exit_code != 0),
+                unpatched_failed_as_expected=unpatched_ok,
                 unpatched_exit_code=res_unpatched.exit_code,
                 patched_passed_as_expected=False,
                 patched_exit_code=-1,
-                detail=f"Failed applying hidden assets to patched base: {msg_h2}",
+                detail=f"PREFLIGHT EVALUATION ERROR (HIDDEN_APPLY_ERROR): Failed applying hidden assets to patched base: {msg_h2}",
+                unpatched_classification=unpatched_cls,
+                evaluation_error=True,
             )
         res_patched = exec_backend.run_command(
             workdir=ws2,
@@ -104,16 +183,34 @@ def run_hidden_preflight(
     finally:
         shutil.rmtree(tmp_patched, ignore_errors=False)
 
-    unpatched_ok = res_unpatched.exit_code != 0
-    patched_ok = res_patched.exit_code == 0
-    overall = unpatched_ok and patched_ok
-
-    if overall:
-        detail = "PREFLIGHT PASS: unpatched failed and known-fix passed."
-    elif not unpatched_ok:
-        detail = "PREFLIGHT FAIL: unpatched base unexpectedly PASSED hidden test (vacuous test)."
+    patched_zero = detect_zero_tests_discovered(res_patched)
+    eval_error = False
+    if patched_zero is not None:
+        patched_ok = False
+        eval_error = True
+        detail = (
+            f"PREFLIGHT EVALUATION ERROR (NO_TESTS_DISCOVERED): known-fix run discovered 0 tests "
+            f"({patched_zero})."
+        )
+    elif res_patched.exit_code != 0:
+        patched_ok = False
+        p_cls, p_reason = classify_preflight_unpatched_result(res_patched)
+        if p_cls in _EVAL_ERROR_CLASSIFICATIONS:
+            eval_error = True
+            detail = (
+                f"PREFLIGHT EVALUATION ERROR ({p_cls}): known-fix run hit {p_reason} "
+                f"(exit={res_patched.exit_code})."
+            )
+        else:
+            detail = f"PREFLIGHT FAIL: known-fix FAILED hidden test (exit={res_patched.exit_code})."
     else:
-        detail = f"PREFLIGHT FAIL: known-fix FAILED hidden test (exit={res_patched.exit_code})."
+        patched_ok = True
+        if unpatched_ok:
+            detail = "PREFLIGHT PASS: unpatched failed with test failure and known-fix passed."
+        else:
+            detail = "PREFLIGHT FAIL: unpatched base unexpectedly PASSED hidden test (vacuous test)."
+
+    overall = unpatched_ok and patched_ok and not eval_error
 
     return PreflightResult(
         task_id=task_id,
@@ -123,6 +220,8 @@ def run_hidden_preflight(
         patched_passed_as_expected=patched_ok,
         patched_exit_code=res_patched.exit_code,
         detail=detail,
+        unpatched_classification=unpatched_cls,
+        evaluation_error=eval_error,
     )
 
 
