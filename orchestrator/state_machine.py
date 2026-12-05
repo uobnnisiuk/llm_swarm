@@ -33,9 +33,11 @@ from orchestrator.llm_client import GenerationRequest, GenerationResponse, Local
 from orchestrator.models import (
     AgentVerdict,
     Arm,
+    AttemptOutcome,
     CandidateDisposition,
     CandidateRecord,
     ExperimentFreezeConfig,
+    ExternalOpStatus,
     Gate2Decision,
     RunRecord,
     RunState,
@@ -123,12 +125,38 @@ class RunStateMachine:
             self.db.update_run_state(run_id, state=run.state, started_at=utc_now_iso())
 
         existing_cands = self.db.list_candidates_for_run(run_id)
+        existing_ops = self._list_external_ops_for_run(run_id)
         iteration_no = max((c.iteration_no for c in existing_cands), default=0) + 1
         last_error_hash: str | None = None
         same_error_streak = 0
         feedback = ""
         pr_id: str | None = None
         seen_comment_ids: set[str] = set()
+
+        for op in existing_ops:
+            if op["logical_op_type"] == "CREATE_PR" and op.get("remote_id"):
+                pr_id = str(op["remote_id"])
+            elif op["logical_op_type"] in ("POST_REVIEW_REQUEST", "POST_FORMAT_REPAIR") and op.get("remote_id"):
+                seen_comment_ids.add(str(op["remote_id"]))
+        for cand in existing_cands:
+            for rev in self.db.list_cloud_reviews(cand.candidate_id):
+                if rev.remote_comment_id:
+                    seen_comment_ids.add(rev.remote_comment_id)
+
+        resume_gate2_cand: CandidateRecord | None = None
+        if arm.uses_cloud and run.state == RunState.GATE2_REVIEWING.value:
+            pending_g2 = [
+                c
+                for c in existing_cands
+                if c.disposition == CandidateDisposition.PENDING_GATE2.value
+            ]
+            if pending_g2:
+                resume_gate2_cand = pending_g2[-1]
+        elif run.state == RunState.REFINING.value and existing_cands:
+            for cand in reversed(existing_cands):
+                if cand.rejection_reason:
+                    feedback = cand.rejection_reason
+                    break
 
         def _elapsed_wall() -> float:
             return round(prior_wall + (time.monotonic() - run_start_mono), 4)
@@ -212,6 +240,119 @@ class RunStateMachine:
             return self.db.get_run(run_id)  # type: ignore[return-value]
 
         try:
+            if resume_gate2_cand is not None:
+                _check_timeout()
+                if self.cloud_client is None:
+                    return _finalize(
+                        AgentVerdict.BLOCKED_EXTERNAL,
+                        reason="CloudReviewClient not configured for cloud-enabled arm",
+                    )
+                chosen_cand = resume_gate2_cand
+                chosen_patch_text = (
+                    self.sync.ledger_repo_dir / chosen_cand.patch_path
+                ).read_text(encoding="utf-8")
+                pr_id = self.cloud_client.ensure_review_pr(
+                    run_id=run_id,
+                    task_id=task.task_id,
+                    candidate=chosen_cand,
+                    spec_summary=spec_text,
+                    head_branch=f"swarm/{run_id}",
+                )
+                review_request_comment_id = self._reconnect_gate2_review_request(
+                    run_id=run_id,
+                    pr_id=pr_id,
+                    candidate=chosen_cand,
+                    patch_text=chosen_patch_text,
+                    iteration_no=chosen_cand.iteration_no,
+                    seen_comment_ids=seen_comment_ids,
+                )
+                if review_request_comment_id:
+                    seen_comment_ids.add(review_request_comment_id)
+
+                gate2_outcome = self._existing_gate2_outcome(chosen_cand)
+                if gate2_outcome is None:
+                    gate2_outcome = self._await_gate2_decision(
+                        run_id=run_id,
+                        pr_id=pr_id,
+                        candidate=chosen_cand,
+                        patch_text=chosen_patch_text,
+                        seen_comment_ids=seen_comment_ids,
+                        metrics=metrics,
+                        check_timeout=_check_timeout,
+                    )
+
+                if gate2_outcome["status"] == "BLOCKED_EXTERNAL":
+                    return _finalize(
+                        AgentVerdict.BLOCKED_EXTERNAL,
+                        reason=gate2_outcome["reason"],
+                    )
+                if gate2_outcome["status"] == "TIMEOUT":
+                    return _finalize(
+                        AgentVerdict.TIMEOUT,
+                        reason=gate2_outcome["reason"],
+                    )
+
+                g2_dec_resumed: Gate2Decision = gate2_outcome["decision"]
+                if g2_dec_resumed == Gate2Decision.APPROVED:
+                    self.db.update_candidate_disposition(
+                        chosen_cand.candidate_id,
+                        gate2_decision=Gate2Decision.APPROVED.value,
+                        disposition=CandidateDisposition.SELECTED_FINAL.value,
+                    )
+                    return _finalize(
+                        AgentVerdict.CLAIMED_VERIFIED,
+                        selected_candidate=chosen_cand,
+                        reason="Approved by Gate 2 with exact patch SHA-256 match (resumed)",
+                    )
+
+                if g2_dec_resumed == Gate2Decision.REFUTE_HYPOTHESIS:
+                    ev_ref = (
+                        gate2_outcome.get("evidence_ref")
+                        or f"reviews/{chosen_cand.candidate_id}.md"
+                    )
+                    self.db.update_candidate_disposition(
+                        chosen_cand.candidate_id,
+                        gate2_decision=Gate2Decision.REFUTE_HYPOTHESIS.value,
+                        disposition=CandidateDisposition.REJECTED_BY_GATE2.value,
+                        rejection_reason="Hypothesis refuted by Gate 2 cloud reviewer",
+                    )
+                    return _finalize(
+                        AgentVerdict.CLAIMED_REFUTED,
+                        evidence_ref=ev_ref,
+                        reason="Refuted by Gate 2 cloud reviewer (resumed)",
+                    )
+
+                self.db.update_candidate_disposition(
+                    chosen_cand.candidate_id,
+                    gate2_decision=Gate2Decision.REQUEST_CHANGES.value,
+                    disposition=CandidateDisposition.REJECTED_BY_GATE2.value,
+                    rejection_reason=str(
+                        gate2_outcome.get("feedback", "REQUEST_CHANGES")
+                    )[:500],
+                )
+                if metrics["retry_count"] >= self.freeze_cfg.budgets.max_retries_per_run:
+                    return _finalize(
+                        AgentVerdict.EXHAUSTED,
+                        reason=(
+                            f"Max retries ({self.freeze_cfg.budgets.max_retries_per_run}) "
+                            "exhausted after Gate 2 REQUEST_CHANGES"
+                        ),
+                    )
+                metrics["retry_count"] += 1
+                feedback = str(
+                    gate2_outcome.get("feedback", "Gate 2 requested changes")
+                )
+                _transition(
+                    RunState.REFINING,
+                    event={
+                        "event": "gate2_refining",
+                        "candidate_id": chosen_cand.candidate_id,
+                        "retry_count": metrics["retry_count"],
+                        "resumed": True,
+                    },
+                )
+                iteration_no = max(iteration_no, chosen_cand.iteration_no + 1)
+
             while True:
                 _check_timeout()
 
@@ -614,6 +755,103 @@ class RunStateMachine:
             # Always clean up ephemeral generation workspaces after agent phase ends
             if run_workdir_base.exists():
                 shutil.rmtree(run_workdir_base, ignore_errors=True)
+
+    def _list_external_ops_for_run(self, run_id: str) -> list[dict[str, Any]]:
+        rows = self.db._conn.execute(
+            "SELECT * FROM external_ops WHERE run_id = ? ORDER BY created_at, idem_key",
+            (run_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def _existing_gate2_outcome(
+        self, candidate: CandidateRecord
+    ) -> dict[str, Any] | None:
+        if candidate.gate2_decision not in (
+            Gate2Decision.APPROVED.value,
+            Gate2Decision.REQUEST_CHANGES.value,
+            Gate2Decision.REFUTE_HYPOTHESIS.value,
+        ):
+            return None
+        valid_reviews = [
+            r
+            for r in self.db.list_cloud_reviews(candidate.candidate_id)
+            if r.is_hash_valid == 1
+        ]
+        latest = valid_reviews[-1] if valid_reviews else None
+        return {
+            "status": "DECIDED",
+            "decision": Gate2Decision(candidate.gate2_decision),
+            "feedback": candidate.rejection_reason or candidate.gate2_decision,
+            "evidence_ref": latest.raw_review_path if latest is not None else None,
+        }
+
+    def _reconnect_gate2_review_request(
+        self,
+        *,
+        run_id: str,
+        pr_id: str,
+        candidate: CandidateRecord,
+        patch_text: str,
+        iteration_no: int,
+        seen_comment_ids: set[str],
+    ) -> str | None:
+        """Reconnect a resumed PENDING_GATE2 candidate to its existing review request op."""
+        assert self.cloud_client is not None
+        req_prefix = f"{candidate.candidate_id}:{candidate.patch_sha256[:12]}:"
+        matching_ops = [
+            op
+            for op in self._list_external_ops_for_run(run_id)
+            if op["logical_op_type"] == "POST_REVIEW_REQUEST"
+            and str(op["target_ref"]).startswith(req_prefix)
+        ]
+
+        for op in reversed(matching_ops):
+            if op["status"] == ExternalOpStatus.COMMITTED.value and op.get("remote_id"):
+                remote_id = str(op["remote_id"])
+                seen_comment_ids.add(remote_id)
+                return remote_id
+
+        for op in reversed(matching_ops):
+            if op["status"] == ExternalOpStatus.PENDING.value:
+                idem_key = str(op["idem_key"])
+                started_at = utc_now_iso()
+                existing_remote_id = self.cloud_client.transport.find_comment_by_idem_key(
+                    pr_id, idem_key
+                )
+                if existing_remote_id is not None:
+                    self.db.record_op_attempt(
+                        idem_key,
+                        AttemptOutcome.DUPLICATE_DETECTED.value,
+                        started_at=started_at,
+                        error_detail=(
+                            f"Gate 2 resume found existing remote_id={existing_remote_id}"
+                        ),
+                    )
+                    self.db.mark_external_op_status(
+                        idem_key,
+                        ExternalOpStatus.COMMITTED.value,
+                        remote_id=existing_remote_id,
+                    )
+                    seen_comment_ids.add(existing_remote_id)
+                    return existing_remote_id
+
+                parts = str(op["target_ref"]).split(":", 2)
+                reason = parts[2] if len(parts) == 3 and parts[2] else f"iter-{iteration_no}"
+                return self.cloud_client.post_review_request(
+                    run_id=run_id,
+                    pr_id=pr_id,
+                    candidate=candidate,
+                    patch_text=patch_text,
+                    reason=reason,
+                )
+
+        return self.cloud_client.post_review_request(
+            run_id=run_id,
+            pr_id=pr_id,
+            candidate=candidate,
+            patch_text=patch_text,
+            reason=f"iter-{iteration_no}",
+        )
 
     def _await_gate2_decision(
         self,

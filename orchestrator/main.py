@@ -7,6 +7,11 @@ import json
 import sys
 from pathlib import Path
 
+from orchestrator.backup_bundle import (
+    BackupStatusCode,
+    GenerationBackupManager,
+    resolve_backup_config,
+)
 from orchestrator.cloud_review_client import CloudReviewClient, GitHubCLITransport
 from orchestrator.config import (
     build_freeze_manifest,
@@ -43,7 +48,16 @@ def cli_main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init-db", help="Initialize SQLite WAL DB and Git ledger_repo")
     sub.add_parser("reconcile", help="Run Fail-Closed integrity check and crash recovery")
-    sub.add_parser("status", help="Print JSON summary of runs")
+    sub.add_parser("status", help="Print JSON summary of runs and backup state")
+    backup_p = sub.add_parser(
+        "backup",
+        help="Create and transfer a same-generation backup bundle with receipt confirmation",
+    )
+    backup_p.add_argument(
+        "--status-only",
+        action="store_true",
+        help="Print backup confirmation and untransferred generation delta without transferring",
+    )
     run_p = sub.add_parser("run", help="Reconcile and execute all queued runs")
     run_p.add_argument("--task-id", action="append", default=[], help="Optional task IDs to enqueue")
 
@@ -106,14 +120,20 @@ def cli_main(argv: list[str] | None = None) -> int:
 
     cp = node_paths["control_plane"]
     gw = node_paths.get("gateway_and_backup", {})
+    backup_cfg = resolve_backup_config(node_paths)
     db = SwarmDB(Path(cp["db_path"]))
     sync = LedgerSyncBackup(
         Path(cp["ledger_repo_dir"]),
         db,
-        mirror_git_remote=gw.get("backup_git_mirror_remote") or None,
-        sqlite_backup_dir=Path(gw["backup_sqlite_local_dir"])
-        if gw.get("backup_sqlite_local_dir")
-        else None,
+        mirror_git_remote=backup_cfg["backup_git_mirror_remote"],
+        sqlite_backup_dir=None,
+    )
+    backup_mgr = GenerationBackupManager(
+        db=db,
+        ledger_repo_dir=Path(cp["ledger_repo_dir"]),
+        staging_dir=backup_cfg["backup_staging_dir"],
+        backup_target=backup_cfg["backup_sqlite_rsync_target"],
+        mirror_git_remote=backup_cfg["backup_git_mirror_remote"],
     )
 
     try:
@@ -152,8 +172,41 @@ def cli_main(argv: list[str] | None = None) -> int:
                 }
                 for r in db.list_runs()
             ]
-            print(json.dumps({"runs": runs}, indent=2))
+            print(
+                json.dumps(
+                    {"runs": runs, "backup": backup_mgr.get_backup_status().to_dict()},
+                    indent=2,
+                )
+            )
             return 0
+
+        if args.command == "backup":
+            db.initialize()
+            sync.ensure_ledger_repo()
+            if args.status_only:
+                print(json.dumps(backup_mgr.get_backup_status().to_dict(), indent=2))
+                return 0
+            protected_file = Path(cp["protected_paths_file"])
+            freeze_manifest = build_freeze_manifest(
+                args.freeze_config,
+                protected_file,
+                node_paths_file=args.node_paths,
+            )
+            result = backup_mgr.create_and_transfer_bundle(
+                freeze_manifest=freeze_manifest,
+            )
+            print(
+                json.dumps(
+                    {
+                        "result": result.to_dict(),
+                        "backup": backup_mgr.get_backup_status().to_dict(),
+                    },
+                    indent=2,
+                )
+            )
+            if result.status == BackupStatusCode.NOT_CONFIGURED.value:
+                return 3
+            return 0 if result.confirmed else 23
 
         if args.command == "run":
             db.initialize()

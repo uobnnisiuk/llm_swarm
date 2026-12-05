@@ -36,5 +36,6 @@ compute_plane_mode_b:
 gateway_and_backup:
   isolated_github_repo: "" # MUST be an isolated Private repo; NEVER uobnnisiuk/footprint-sim
   backup_git_mirror_remote: "" # e.g., swarm@mac-mini-m4:/Users/swarm/backups/ledger_repo.git
-  backup_sqlite_rsync_target: "" # e.g., swarm@mac-mini-m4:/Users/swarm/backups/sqlite_snapshots/
+  backup_sqlite_rsync_target: "" # Canonical backup bundle destination: e.g., swarm@mac-mini-m4:/Users/swarm/backups/sqlite_snapshots/ (or local dir in tests)
+  backup_staging_dir: "" # Optional local atomic staging dir for backup bundles (defaults to <control_plane.base_dir>/backup_staging)
   review_request_label: "swarm-review-requested"
