@@ -1,0 +1,44 @@
+# Gate 1 Canonical CI Profile for CAL-02
+# Extracted verbatim from base commit .github/workflows/ci.yml (Footprint Sim CI)
+# Verified identical to CAL-01 CI and global.json configuration.
+# Reference: DESIGN.md Section 5.2, OPEN_ISSUES.md OI-01
+
+task_id: "CAL-02"
+source_workflow: ".github/workflows/ci.yml"
+dotnet_sdk_version: "8.0.100"
+environment:
+  PYTHONDONTWRITEBYTECODE: "1"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+  MSBUILDDISABLENODEREUSE: "1"
+  NUGET_PACKAGES: "/nuget_cache"
+container_options:
+  network: "none"
+  memory_limit_gib: 6.0
+  memory_swap_gib: 6.0
+  nuget_cache_readonly: true
+steps:
+  - name: "Check automation scripts"
+    command: "python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v"
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+  - name: "Check environment"
+    command: "bash scripts/check-environment.sh"
+  - name: "Restore (offline cache)"
+    command: "dotnet restore FootprintSim.sln --source /nuget_cache --ignore-failed-sources"
+    ci_original_command: "dotnet restore FootprintSim.sln"
+  - name: "Build"
+    command: "dotnet build FootprintSim.sln --no-restore -c Release -m:2"
+    ci_original_command: "dotnet build FootprintSim.sln --no-restore -c Release"
+  - name: "Test"
+    command: "dotnet test FootprintSim.sln --no-build --no-restore -c Release"
+  - name: "Format"
+    command: "dotnet format FootprintSim.sln --verify-no-changes --no-restore"
+  - name: "Check S0"
+    command: "dotnet run --no-build -c Release --project src/FootprintSim.Cli -- --scenario scenarios/s0_walking_baseline/scenario.json --seed 42 --output results/s0"
+  - name: "Check S1"
+    command: "dotnet run --no-build -c Release --project src/FootprintSim.Cli -- --scenario scenarios/s1_debris_transport/scenario.json --seed 42 --output results/s1"
+  - name: "Check evaluation harness"
+    command: "dotnet run --no-build -c Release --project src/FootprintSim.Cli -- evaluate --scenarios scenarios --seeds 0..19 --strategies all --output results/evaluation"
+cleanup_after_run:
+  - "results"

@@ -1,0 +1,27 @@
+# Protected Paths List (Extended Regular Expressions)
+# Reference: DESIGN.md Section 5.1, AGENTS.md Section 3
+# Verified against Footprint-sim base commits (CAL-01 / CAL-02).
+# Any modified, staged, or UNTRACKED file matching these patterns causes
+# immediate Gate 1 rejection (exit code 10: GATE1_FAIL:PROTECTED_PATH_TOUCHED).
+
+# CI workflows and automation scripts
+^\.github/
+
+# Git ignore rules (prevents hiding untracked files from git ls-files)
+^\.gitignore$
+
+# Agent governance rules
+^AGENTS\.md$
+
+# .NET SDK and build configuration
+^global\.json$
+^Directory\.Build\.(props|targets)$
+\.sln$
+\.csproj$
+
+# Verification and operational scripts / tooling
+^scripts/
+^tools/
+
+# Existing test suite directory (blocks both modification and unauthorized test additions)
+^tests/

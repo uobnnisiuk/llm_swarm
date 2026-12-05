@@ -1,0 +1,26 @@
+# Experiment Freeze Configuration Template (Phase 1)
+# Reference: EXPERIMENT_PROTOCOL.md Section 5, DESIGN.md Section 2
+# NOTE: [推定] values must be confirmed after Stage A calibration measurements on target hardware
+# before freezing and tagging for Stage B.
+
+freeze_version: "p1-eval-v1"
+execution_mode: "MODE_A_EVO" # Switch to "MODE_B_K8_BUILD_SPLIT" if contention is observed on EVO-X3
+arms_enabled:
+  - "G1_SINGLE_NO_CLOUD"
+  - "G2_SINGLE_WITH_CLOUD"
+  - "G3_MULTI_NO_CLOUD"
+  - "G4_MULTI_WITH_CLOUD"
+budgets:
+  max_wall_time_per_run_sec: 1800       # [推定] Confirm after Stage A実測
+  max_retries_per_run: 4                # Gate 1 / Gate 2 refinement retry cap
+  max_same_error_hash_repeats: 2        # Early termination on consecutive identical errors
+  parallel_slots_g3_g4: 2               # Parallel Qwen4 slots for G3/G4 within 61.4 GiB OS RAM
+  cloud_review_timeout_sec: 900         # [推定] Async cloud AI review wait cap
+  container_memory_limit_gib: 6.0       # .NET build/test container hard cap (--memory & --memory-swap)
+  strata_host_ram_limit_gib: 30.0       # EVO-X3 OS RAM cap for experimental Strata engine
+cloud_review:
+  require_exact_patch_sha256: true      # Reject approvals targeting stale patch hashes
+  max_format_repair_requests: 2         # Retry limit on malformed reviewer YAML
+  poll_interval_sec: 15                 # Polling interval for async PR review comments
+backup_policy:
+  mode: "SYNC_ON_STATE_COMMIT"          # Git-first commit -> SQLite commit -> remote mirror/snapshot

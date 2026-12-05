@@ -1,0 +1,663 @@
+"""Run State Machine for Swarm Phase 1 (4-arm execution, 6-verdict classification, full metrics).
+
+Reference: DESIGN.md Section 4 & 6.3, EXPERIMENT_PROTOCOL.md Section 2 & 4.
+"""
+
+from __future__ import annotations
+
+import shutil
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from orchestrator.cloud_review_client import CloudReviewClient, RemoteComment
+from orchestrator.db import SwarmDB, utc_now_iso
+from orchestrator.gate1_runner import Gate1Result, Gate1Runner, extract_candidate_patch
+from orchestrator.idempotency import FatalExternalError, TransientExternalError
+from orchestrator.llm_client import GenerationRequest, GenerationResponse, LocalLLMClient, LocalLLMResourceError
+from orchestrator.models import (
+    AgentVerdict,
+    Arm,
+    CandidateDisposition,
+    CandidateRecord,
+    ExperimentFreezeConfig,
+    Gate2Decision,
+    RunRecord,
+    RunState,
+    TaskRecord,
+)
+from orchestrator.sync_backup import LedgerSyncBackup
+from scripts.snapshot_builder import materialize_isolated_workspace
+
+
+class WallClockTimeoutError(RuntimeError):
+    """Raised when a run exceeds budgets.max_wall_time_per_run_sec."""
+
+
+@dataclass
+class RunExecutionHooks:
+    """Optional hooks for deterministic testing (e.g., AT-13 crash injection, mock cloud replies)."""
+
+    on_state_entered: Callable[[str, str], None] | None = None
+    on_review_requested: Callable[[str, str, CandidateRecord], list[RemoteComment]] | None = None
+
+
+class RunStateMachine:
+    """Executes a single experimental run through the Phase 1 state machine."""
+
+    def __init__(
+        self,
+        *,
+        db: SwarmDB,
+        sync_backup: LedgerSyncBackup,
+        freeze_cfg: ExperimentFreezeConfig,
+        llm_client: LocalLLMClient,
+        gate1_runner: Gate1Runner,
+        workdirs_root: Path,
+        snapshots_dir: Path,
+        cloud_client: CloudReviewClient | None = None,
+        hooks: RunExecutionHooks | None = None,
+    ) -> None:
+        self.db = db
+        self.sync = sync_backup
+        self.freeze_cfg = freeze_cfg
+        self.llm_client = llm_client
+        self.gate1_runner = gate1_runner
+        self.workdirs_root = Path(workdirs_root)
+        self.snapshots_dir = Path(snapshots_dir)
+        self.cloud_client = cloud_client
+        self.hooks = hooks or RunExecutionHooks()
+
+    def execute_run(self, run_id: str) -> RunRecord:
+        run = self.db.get_run(run_id)
+        if run is None:
+            raise KeyError(f"Run not found: {run_id}")
+        if run.state in (RunState.COMPLETED_AGENT_PHASE.value, RunState.EVALUATED.value):
+            return run
+
+        task = self.db.get_task(run.task_id)
+        if task is None:
+            raise KeyError(f"Task not found: {run.task_id}")
+
+        arm = Arm(run.arm)
+        spec_text = Path(task.spec_path).read_text(encoding="utf-8")
+        snapshot_tar = self.snapshots_dir / f"{task.task_id}.tar"
+        run_workdir_base = self.workdirs_root / run_id
+        run_start_mono = time.monotonic()
+        prior_wall = run.wall_time_sec
+
+        # Cumulative metrics initialized from DB so resumed runs preserve counters
+        metrics = {
+            "gpu_occupancy_sec": run.gpu_occupancy_sec,
+            "cloud_wait_sec": run.cloud_wait_sec,
+            "local_prompt_tokens": run.local_prompt_tokens,
+            "local_completion_tokens": run.local_completion_tokens,
+            "cloud_prompt_tokens": run.cloud_prompt_tokens,
+            "cloud_completion_tokens": run.cloud_completion_tokens,
+            "retry_count": run.retry_count,
+        }
+
+        if not run.started_at:
+            self.db.update_run_state(run_id, state=run.state, started_at=utc_now_iso())
+
+        existing_cands = self.db.list_candidates_for_run(run_id)
+        iteration_no = max((c.iteration_no for c in existing_cands), default=0) + 1
+        last_error_hash: str | None = None
+        same_error_streak = 0
+        feedback = ""
+        pr_id: str | None = None
+        seen_comment_ids: set[str] = set()
+
+        def _elapsed_wall() -> float:
+            return round(prior_wall + (time.monotonic() - run_start_mono), 4)
+
+        def _check_timeout() -> None:
+            if _elapsed_wall() > self.freeze_cfg.budgets.max_wall_time_per_run_sec:
+                raise WallClockTimeoutError(
+                    f"Run {run_id} exceeded max_wall_time_per_run_sec="
+                    f"{self.freeze_cfg.budgets.max_wall_time_per_run_sec}"
+                )
+
+        def _transition(new_state: RunState, event: dict[str, Any], extra_paths: list[Path] | None = None, **updates: Any) -> None:
+            self.sync.commit_state_transition(
+                run_id,
+                new_state=new_state.value,
+                audit_event=event,
+                extra_paths=extra_paths,
+                wall_time_sec=_elapsed_wall(),
+                gpu_occupancy_sec=round(metrics["gpu_occupancy_sec"], 4),
+                cloud_wait_sec=round(metrics["cloud_wait_sec"], 4),
+                local_prompt_tokens=metrics["local_prompt_tokens"],
+                local_completion_tokens=metrics["local_completion_tokens"],
+                cloud_prompt_tokens=metrics["cloud_prompt_tokens"],
+                cloud_completion_tokens=metrics["cloud_completion_tokens"],
+                retry_count=metrics["retry_count"],
+                **updates,
+            )
+            if self.hooks.on_state_entered:
+                self.hooks.on_state_entered(run_id, new_state.value)
+
+        def _finalize(
+            verdict: AgentVerdict,
+            *,
+            selected_candidate: CandidateRecord | None = None,
+            evidence_ref: str | None = None,
+            reason: str = "",
+            unresolved_risks: list[str] | None = None,
+        ) -> RunRecord:
+            finished_at = utc_now_iso()
+            wall_sec = _elapsed_wall()
+            claim_payload = {
+                "schema_version": "claim-v1",
+                "run_id": run_id,
+                "task_id": task.task_id,
+                "arm": arm.value,
+                "experiment_freeze_sha256": run.experiment_freeze_sha256,
+                "agent_verdict": verdict.value,
+                "agent_evidence_ref": evidence_ref,
+                "selected_candidate_id": selected_candidate.candidate_id if selected_candidate else None,
+                "selected_patch_sha256": selected_candidate.patch_sha256 if selected_candidate else None,
+                "independent_verdict": None,  # Populated upon EVALUATED (SR-08)
+                "metrics": {
+                    "wall_time_sec": wall_sec,
+                    "gpu_occupancy_sec": round(metrics["gpu_occupancy_sec"], 4),
+                    "cloud_wait_sec": round(metrics["cloud_wait_sec"], 4),
+                    "local_prompt_tokens": metrics["local_prompt_tokens"],
+                    "local_completion_tokens": metrics["local_completion_tokens"],
+                    "cloud_prompt_tokens": metrics["cloud_prompt_tokens"],
+                    "cloud_completion_tokens": metrics["cloud_completion_tokens"],
+                    "retry_count": metrics["retry_count"],
+                },
+                "unresolved_risks": unresolved_risks or [],
+            }
+            claim_path = self.sync.write_claim_json(run_id, claim_payload)
+            _transition(
+                RunState.COMPLETED_AGENT_PHASE,
+                event={
+                    "event": "completed_agent_phase",
+                    "run_id": run_id,
+                    "agent_verdict": verdict.value,
+                    "selected_candidate_id": selected_candidate.candidate_id if selected_candidate else None,
+                    "reason": reason,
+                    "is_operational_failure": verdict.is_operational_failure,
+                },
+                extra_paths=[claim_path],
+                agent_verdict=verdict.value,
+                agent_evidence_ref=evidence_ref,
+                selected_candidate_id=selected_candidate.candidate_id if selected_candidate else None,
+                finished_at=finished_at,
+            )
+            return self.db.get_run(run_id)  # type: ignore[return-value]
+
+        try:
+            while True:
+                _check_timeout()
+
+                # --- GENERATING ---
+                _transition(
+                    RunState.GENERATING,
+                    event={"event": "enter_generating", "iteration_no": iteration_no},
+                )
+                num_slots = self.freeze_cfg.budgets.parallel_slots_g3_g4 if arm.is_multi else 1
+                slot_names = [f"qwen4-slot-{i + 1}" for i in range(num_slots)]
+
+                # Materialize fresh isolated workspace per slot (zero hidden_assets!)
+                slot_workdirs: dict[str, Path] = {}
+                for slot in slot_names:
+                    ws = run_workdir_base / f"iter-{iteration_no}" / slot
+                    if ws.exists():
+                        shutil.rmtree(ws)
+                    materialize_isolated_workspace(snapshot_tar, ws)
+                    slot_workdirs[slot] = ws
+
+                # Execute generation (parallel across slots for G3/G4)
+                def _run_slot_gen(slot: str) -> tuple[str, GenerationResponse]:
+                    req = GenerationRequest(
+                        run_id=run_id,
+                        task_id=task.task_id,
+                        iteration_no=iteration_no,
+                        worker_slot=slot,
+                        spec_text=spec_text,
+                        feedback=feedback,
+                        workdir=slot_workdirs[slot],
+                    )
+                    return slot, self.llm_client.generate(req)
+
+                gen_results: list[tuple[str, GenerationResponse]] = []
+                if num_slots > 1:
+                    with ThreadPoolExecutor(max_workers=num_slots) as pool:
+                        gen_results = list(pool.map(_run_slot_gen, slot_names))
+                else:
+                    gen_results = [_run_slot_gen(slot_names[0])]
+
+                # Record local LLM metrics and check for hypothesis refutation
+                refutation_hit: tuple[str, GenerationResponse] | None = None
+                for slot, gres in gen_results:
+                    metrics["gpu_occupancy_sec"] += gres.gpu_occupancy_sec
+                    metrics["local_prompt_tokens"] += gres.prompt_tokens
+                    metrics["local_completion_tokens"] += gres.completion_tokens
+                    if gres.refute_hypothesis and gres.refutation_evidence:
+                        refutation_hit = (slot, gres)
+                    else:
+                        _apply_file_edits(slot_workdirs[slot], gres.file_edits)
+
+                if refutation_hit is not None:
+                    slot, gres = refutation_hit
+                    ev_file = self.sync.ledger_repo_dir / "audit" / f"{run_id}_refutation_iter{iteration_no}.md"
+                    ev_file.parent.mkdir(parents=True, exist_ok=True)
+                    ev_file.write_text(str(gres.refutation_evidence), encoding="utf-8")
+                    self.sync.commit_ledger(
+                        f"audit({run_id}): record refutation evidence", paths=[ev_file]
+                    )
+                    return _finalize(
+                        AgentVerdict.CLAIMED_REFUTED,
+                        evidence_ref=f"audit/{ev_file.name}",
+                        reason=f"Refuted by {slot}",
+                    )
+
+                _check_timeout()
+
+                # --- GATE1_VERIFYING ---
+                _transition(
+                    RunState.GATE1_VERIFYING,
+                    event={"event": "enter_gate1", "iteration_no": iteration_no, "slots": slot_names},
+                )
+                passed_entries: list[dict[str, Any]] = []
+                failed_results: list[tuple[CandidateRecord, Gate1Result]] = []
+                patch_files_created: list[Path] = []
+
+                for slot_idx, (slot, _gres) in enumerate(gen_results, start=1):
+                    _check_timeout()
+                    ws = slot_workdirs[slot]
+                    g1_res = self.gate1_runner.run(
+                        ws,
+                        Path(task.gate1_profile_path),
+                        step_timeout_sec=self.freeze_cfg.budgets.max_wall_time_per_run_sec,
+                    )
+                    if g1_res.oom_killed:
+                        return _finalize(
+                            AgentVerdict.RESOURCE_ABORTED,
+                            reason=f"Gate 1 OOMKill (exit 137) on {slot}: {g1_res.error_summary}",
+                        )
+                    if g1_res.timed_out:
+                        return _finalize(
+                            AgentVerdict.TIMEOUT,
+                            reason=f"Gate 1 step timed out on {slot}",
+                        )
+
+                    patch_text, patch_sha = extract_candidate_patch(ws)
+                    cand_id = f"cand-{run_id}-i{iteration_no}-s{slot_idx}"
+                    patch_rel = f"patches/{cand_id}.patch"
+                    patch_abs = self.sync.ledger_repo_dir / patch_rel
+                    patch_abs.parent.mkdir(parents=True, exist_ok=True)
+                    patch_abs.write_text(patch_text, encoding="utf-8")
+                    patch_files_created.append(patch_abs)
+
+                    if g1_res.passed:
+                        cand = CandidateRecord(
+                            candidate_id=cand_id,
+                            run_id=run_id,
+                            iteration_no=iteration_no,
+                            worker_slot=slot,
+                            patch_path=patch_rel,
+                            patch_sha256=patch_sha,
+                            gate1_passed=1,
+                            gate1_duration_sec=g1_res.duration_sec,
+                            gate1_peak_rss_mib=g1_res.peak_rss_mib,
+                            gate2_decision=(
+                                Gate2Decision.PENDING.value
+                                if arm.uses_cloud
+                                else Gate2Decision.NOT_APPLICABLE.value
+                            ),
+                            disposition=(
+                                CandidateDisposition.PENDING_GATE2.value
+                                if arm.uses_cloud
+                                else CandidateDisposition.SELECTED_FINAL.value
+                            ),
+                            rejection_reason=None,
+                            created_at=utc_now_iso(),
+                        )
+                        self.db.insert_candidate(cand)
+                        passed_entries.append(
+                            {
+                                "candidate": cand,
+                                "candidate_id": cand.candidate_id,
+                                "patch_text": patch_text,
+                                "gate1_duration_sec": g1_res.duration_sec,
+                            }
+                        )
+                    else:
+                        cand = CandidateRecord(
+                            candidate_id=cand_id,
+                            run_id=run_id,
+                            iteration_no=iteration_no,
+                            worker_slot=slot,
+                            patch_path=patch_rel,
+                            patch_sha256=patch_sha,
+                            gate1_passed=0,
+                            gate1_duration_sec=g1_res.duration_sec,
+                            gate1_peak_rss_mib=g1_res.peak_rss_mib,
+                            gate2_decision=Gate2Decision.NOT_APPLICABLE.value,
+                            disposition=CandidateDisposition.REJECTED_BY_GATE1.value,
+                            rejection_reason=g1_res.error_summary[:500],
+                            created_at=utc_now_iso(),
+                        )
+                        self.db.insert_candidate(cand)
+                        failed_results.append((cand, g1_res))
+
+                if patch_files_created:
+                    self.sync.commit_ledger(
+                        f"patches({run_id}): iteration {iteration_no}",
+                        paths=patch_files_created,
+                    )
+
+                # All slots failed Gate 1
+                if not passed_entries:
+                    rep_res = failed_results[0][1]
+                    if rep_res.error_hash and rep_res.error_hash == last_error_hash:
+                        same_error_streak += 1
+                    else:
+                        last_error_hash = rep_res.error_hash
+                        same_error_streak = 1
+
+                    if same_error_streak >= self.freeze_cfg.budgets.max_same_error_hash_repeats:
+                        return _finalize(
+                            AgentVerdict.EXHAUSTED,
+                            reason=f"Consecutive identical Gate 1 error hash={last_error_hash} ({same_error_streak}x)",
+                        )
+                    if metrics["retry_count"] >= self.freeze_cfg.budgets.max_retries_per_run:
+                        return _finalize(
+                            AgentVerdict.EXHAUSTED,
+                            reason=f"Max retries ({self.freeze_cfg.budgets.max_retries_per_run}) exhausted at Gate 1",
+                        )
+                    metrics["retry_count"] += 1
+                    feedback = f"Gate 1 failed at {rep_res.failed_step}: {rep_res.error_summary}"
+                    _transition(
+                        RunState.REFINING,
+                        event={
+                            "event": "gate1_retry",
+                            "iteration_no": iteration_no,
+                            "retry_count": metrics["retry_count"],
+                            "error_hash": rep_res.error_hash,
+                        },
+                    )
+                    iteration_no += 1
+                    continue
+
+                # Reset error streak on Gate 1 pass
+                last_error_hash = None
+                same_error_streak = 0
+
+                # Parallel selection for G3 / G4 (losers recorded as DISCARDED_BY_SELECTOR!)
+                if len(passed_entries) > 1:
+                    chosen_id = self.llm_client.select_best_candidate(passed_entries, spec_text)
+                    chosen_entry = next(
+                        (e for e in passed_entries if e["candidate_id"] == chosen_id),
+                        passed_entries[0],
+                    )
+                    for entry in passed_entries:
+                        if entry["candidate_id"] != chosen_entry["candidate_id"]:
+                            self.db.update_candidate_disposition(
+                                entry["candidate_id"],
+                                gate2_decision=Gate2Decision.NOT_APPLICABLE.value,
+                                disposition=CandidateDisposition.DISCARDED_BY_SELECTOR.value,
+                                rejection_reason="Discarded by parallel selector in favor of sibling candidate",
+                            )
+                else:
+                    chosen_entry = passed_entries[0]
+
+                chosen_cand: CandidateRecord = chosen_entry["candidate"]
+                chosen_patch_text: str = chosen_entry["patch_text"]
+
+                # Arms without cloud review (G1, G3) finish here
+                if not arm.uses_cloud:
+                    self.db.update_candidate_disposition(
+                        chosen_cand.candidate_id,
+                        disposition=CandidateDisposition.SELECTED_FINAL.value,
+                    )
+                    return _finalize(
+                        AgentVerdict.CLAIMED_VERIFIED,
+                        selected_candidate=chosen_cand,
+                        reason=f"Passed Gate 1 under {arm.value}",
+                    )
+
+                # --- GATE2_REVIEWING (G2, G4) ---
+                if self.cloud_client is None:
+                    return _finalize(
+                        AgentVerdict.BLOCKED_EXTERNAL,
+                        reason="CloudReviewClient not configured for cloud-enabled arm",
+                    )
+
+                _transition(
+                    RunState.GATE2_REVIEWING,
+                    event={
+                        "event": "enter_gate2",
+                        "candidate_id": chosen_cand.candidate_id,
+                        "patch_sha256": chosen_cand.patch_sha256,
+                    },
+                )
+
+                pr_id = self.cloud_client.ensure_review_pr(
+                    run_id=run_id,
+                    task_id=task.task_id,
+                    candidate=chosen_cand,
+                    spec_summary=spec_text,
+                    head_branch=f"swarm/{run_id}",
+                )
+                self.cloud_client.post_review_request(
+                    run_id=run_id,
+                    pr_id=pr_id,
+                    candidate=chosen_cand,
+                    patch_text=chosen_patch_text,
+                    reason=f"iter-{iteration_no}",
+                )
+
+                # Poll / await cloud reviewer comment (supporting STALE_HASH re-review & format repair)
+                gate2_outcome = self._await_gate2_decision(
+                    run_id=run_id,
+                    pr_id=pr_id,
+                    candidate=chosen_cand,
+                    patch_text=chosen_patch_text,
+                    seen_comment_ids=seen_comment_ids,
+                    metrics=metrics,
+                    check_timeout=_check_timeout,
+                )
+
+                if gate2_outcome["status"] == "BLOCKED_EXTERNAL":
+                    return _finalize(
+                        AgentVerdict.BLOCKED_EXTERNAL,
+                        reason=gate2_outcome["reason"],
+                    )
+                if gate2_outcome["status"] == "TIMEOUT":
+                    return _finalize(
+                        AgentVerdict.TIMEOUT,
+                        reason=gate2_outcome["reason"],
+                    )
+
+                g2_dec: Gate2Decision = gate2_outcome["decision"]
+                if g2_dec == Gate2Decision.APPROVED:
+                    self.db.update_candidate_disposition(
+                        chosen_cand.candidate_id,
+                        gate2_decision=Gate2Decision.APPROVED.value,
+                        disposition=CandidateDisposition.SELECTED_FINAL.value,
+                    )
+                    return _finalize(
+                        AgentVerdict.CLAIMED_VERIFIED,
+                        selected_candidate=chosen_cand,
+                        reason="Approved by Gate 2 with exact patch SHA-256 match",
+                    )
+
+                if g2_dec == Gate2Decision.REFUTE_HYPOTHESIS:
+                    ev_ref = gate2_outcome.get("evidence_ref") or f"reviews/{chosen_cand.candidate_id}.md"
+                    self.db.update_candidate_disposition(
+                        chosen_cand.candidate_id,
+                        gate2_decision=Gate2Decision.REFUTE_HYPOTHESIS.value,
+                        disposition=CandidateDisposition.REJECTED_BY_GATE2.value,
+                        rejection_reason="Hypothesis refuted by Gate 2 cloud reviewer",
+                    )
+                    return _finalize(
+                        AgentVerdict.CLAIMED_REFUTED,
+                        evidence_ref=ev_ref,
+                        reason="Refuted by Gate 2 cloud reviewer",
+                    )
+
+                # REQUEST_CHANGES
+                self.db.update_candidate_disposition(
+                    chosen_cand.candidate_id,
+                    gate2_decision=Gate2Decision.REQUEST_CHANGES.value,
+                    disposition=CandidateDisposition.REJECTED_BY_GATE2.value,
+                    rejection_reason=str(gate2_outcome.get("feedback", "REQUEST_CHANGES"))[:500],
+                )
+                if metrics["retry_count"] >= self.freeze_cfg.budgets.max_retries_per_run:
+                    return _finalize(
+                        AgentVerdict.EXHAUSTED,
+                        reason=f"Max retries ({self.freeze_cfg.budgets.max_retries_per_run}) exhausted after Gate 2 REQUEST_CHANGES",
+                    )
+                metrics["retry_count"] += 1
+                feedback = str(gate2_outcome.get("feedback", "Gate 2 requested changes"))
+                _transition(
+                    RunState.REFINING,
+                    event={
+                        "event": "gate2_refining",
+                        "candidate_id": chosen_cand.candidate_id,
+                        "retry_count": metrics["retry_count"],
+                    },
+                )
+                iteration_no += 1
+
+        except WallClockTimeoutError as exc:
+            return _finalize(AgentVerdict.TIMEOUT, reason=str(exc))
+        except LocalLLMResourceError as exc:
+            return _finalize(AgentVerdict.RESOURCE_ABORTED, reason=str(exc))
+        except (FatalExternalError, TransientExternalError) as exc:
+            return _finalize(AgentVerdict.BLOCKED_EXTERNAL, reason=str(exc))
+        finally:
+            # Always clean up ephemeral generation workspaces after agent phase ends
+            if run_workdir_base.exists():
+                shutil.rmtree(run_workdir_base, ignore_errors=True)
+
+    def _await_gate2_decision(
+        self,
+        *,
+        run_id: str,
+        pr_id: str,
+        candidate: CandidateRecord,
+        patch_text: str,
+        seen_comment_ids: set[str],
+        metrics: dict[str, Any],
+        check_timeout: Callable[[], None],
+    ) -> dict[str, Any]:
+        assert self.cloud_client is not None
+        wait_start = time.monotonic()
+        format_repairs = 0
+        stale_retries = 0
+        max_format_repairs = self.freeze_cfg.cloud_review.max_format_repair_requests
+        review_timeout = self.freeze_cfg.budgets.cloud_review_timeout_sec
+        poll_interval = self.freeze_cfg.cloud_review.poll_interval_sec
+
+        while True:
+            check_timeout()
+            waited = time.monotonic() - wait_start
+            if waited > review_timeout:
+                metrics["cloud_wait_sec"] += waited
+                return {
+                    "status": "BLOCKED_EXTERNAL",
+                    "reason": f"Cloud review timed out after {review_timeout}s",
+                }
+
+            # In tests, hooks.on_review_requested can inject deterministic reviewer comments
+            if self.hooks.on_review_requested:
+                injected = self.hooks.on_review_requested(run_id, pr_id, candidate)
+                for c in injected:
+                    if hasattr(self.cloud_client.transport, "inject_reviewer_comment"):
+                        if c.comment_id not in seen_comment_ids:
+                            self.cloud_client.transport.comments.setdefault(pr_id, []).append(c)
+
+            comments = self.cloud_client.transport.list_comments(pr_id)
+            reviewer_comments = [
+                c
+                for c in comments
+                if c.author != "swarm-orchestrator" and c.comment_id not in seen_comment_ids
+            ]
+
+            for c in reviewer_comments:
+                seen_comment_ids.add(c.comment_id)
+                elapsed_wait = round(time.monotonic() - wait_start, 4)
+                outcome = self.cloud_client.evaluate_review_comment(
+                    run_id=run_id,
+                    candidate=candidate,
+                    comment=c,
+                    wait_time_sec=elapsed_wait,
+                )
+                if outcome.parsed_review and outcome.parsed_review.token_usage_available:
+                    metrics["cloud_prompt_tokens"] += outcome.parsed_review.prompt_tokens
+                    metrics["cloud_completion_tokens"] += outcome.parsed_review.completion_tokens
+
+                if outcome.format_error is not None:
+                    format_repairs += 1
+                    if format_repairs > max_format_repairs:
+                        metrics["cloud_wait_sec"] += elapsed_wait
+                        self.db.update_candidate_disposition(
+                            candidate.candidate_id,
+                            gate2_decision=Gate2Decision.ERROR.value,
+                            rejection_reason=f"Format repair exhausted: {outcome.format_error}",
+                        )
+                        return {
+                            "status": "BLOCKED_EXTERNAL",
+                            "reason": f"Cloud review YAML format errors exceeded limit ({max_format_repairs})",
+                        }
+                    self.cloud_client.post_format_repair_request(
+                        run_id=run_id,
+                        pr_id=pr_id,
+                        candidate=candidate,
+                        attempt_no=format_repairs,
+                        error_detail=outcome.format_error,
+                    )
+                    continue
+
+                if outcome.gate2_decision == Gate2Decision.STALE_HASH:
+                    stale_retries += 1
+                    if stale_retries > max_format_repairs + 1:
+                        metrics["cloud_wait_sec"] += elapsed_wait
+                        return {
+                            "status": "BLOCKED_EXTERNAL",
+                            "reason": "Repeated STALE_HASH reviews; cannot obtain review for current patch",
+                        }
+                    self.cloud_client.post_review_request(
+                        run_id=run_id,
+                        pr_id=pr_id,
+                        candidate=candidate,
+                        patch_text=patch_text,
+                        reason=f"stale-hash-rereview-{stale_retries}",
+                    )
+                    continue
+
+                # Valid hash-matched decision!
+                metrics["cloud_wait_sec"] += elapsed_wait
+                return {
+                    "status": "DECIDED",
+                    "decision": outcome.gate2_decision,
+                    "feedback": outcome.feedback_summary,
+                    "evidence_ref": outcome.evidence_ref,
+                }
+
+            if self.hooks.on_review_requested:
+                # Hook mode without new comments avoids spinning forever
+                metrics["cloud_wait_sec"] += round(time.monotonic() - wait_start, 4)
+                return {
+                    "status": "BLOCKED_EXTERNAL",
+                    "reason": "No further reviewer comments available in mock transport",
+                }
+            time.sleep(min(poll_interval, 1.0))
+
+
+def _apply_file_edits(workdir: Path, file_edits: dict[str, str]) -> None:
+    base = workdir.resolve()
+    for rel_path, content in file_edits.items():
+        target = (base / rel_path).resolve()
+        if base not in target.parents:
+            raise ValueError(f"Refusing path traversal edit outside workdir: {rel_path!r}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")

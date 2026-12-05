@@ -1,0 +1,17 @@
+AT-ID: AT-11
+Description: Patch SHA-256 binding & stale approval invalidation STALE_HASH (Agy complete)
+Started-UTC: 2026-12-05T09:41:31Z
+Finished-UTC: 2026-12-05T09:41:31Z
+Command: /usr/bin/python3 -m unittest -v tests.test_step3_idempotency_and_cloud_review.TestStep3IdempotencyAndCloudReview.test_at11_stale_patch_hash_approval_is_invalidated
+Exit-Code: 0
+Result: PASS
+--- STDOUT ---
+
+--- STDERR ---
+test_at11_stale_patch_hash_approval_is_invalidated (tests.test_step3_idempotency_and_cloud_review.TestStep3IdempotencyAndCloudReview.test_at11_stale_patch_hash_approval_is_invalidated) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.060s
+
+OK
+

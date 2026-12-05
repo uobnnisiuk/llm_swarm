@@ -1,0 +1,18 @@
+AT-ID: AT-12
+Description: Cloud review YAML parse & crash-after-send external op idempotency (Agy mock complete; real GitHub PR delegated to Muse)
+Started-UTC: 2026-12-05T09:41:31Z
+Finished-UTC: 2026-12-05T09:41:31Z
+Command: /usr/bin/python3 -m unittest -v tests.test_step3_idempotency_and_cloud_review.TestStep3IdempotencyAndCloudReview.test_at12_crash_after_remote_post_idempotency_no_duplicate tests.test_step3_idempotency_and_cloud_review.TestStep3IdempotencyAndCloudReview.test_malformed_yaml_and_production_repo_guard
+Exit-Code: 0
+Result: PASS
+--- STDOUT ---
+
+--- STDERR ---
+test_at12_crash_after_remote_post_idempotency_no_duplicate (tests.test_step3_idempotency_and_cloud_review.TestStep3IdempotencyAndCloudReview.test_at12_crash_after_remote_post_idempotency_no_duplicate) ... ok
+test_malformed_yaml_and_production_repo_guard (tests.test_step3_idempotency_and_cloud_review.TestStep3IdempotencyAndCloudReview.test_malformed_yaml_and_production_repo_guard) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.106s
+
+OK
+

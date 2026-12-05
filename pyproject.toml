@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "swarm-phase1"
+version = "0.1.0"
+description = "Autonomous Multi-Agent Swarm Phase 1 Orchestrator, Verification Cascade, and Independent Evaluator"
+requires-python = ">=3.11"
+dependencies = [
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "jsonschema>=4.10",
+    "psutil>=5.9",
+]
+
+[project.scripts]
+swarm-orchestrator = "orchestrator.main:cli_main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["orchestrator*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]

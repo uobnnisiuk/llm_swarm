@@ -1,0 +1,18 @@
+AT-ID: AT-07-MOCK
+Description: OOMKill exit-137 detection -> RESOURCE_ABORTED mock verification (real K8/EVO cgroup OOM delegated to Muse)
+Started-UTC: 2026-12-05T09:41:23Z
+Finished-UTC: 2026-12-05T09:41:25Z
+Command: /usr/bin/python3 -m unittest -v tests.test_step2_snapshot_gate1_backend.TestStep2SnapshotGate1Backend.test_gate1_detects_oom_kill_exit_137 tests.test_step4_state_machine_scheduler_reconcile.TestStep4StateMachineSchedulerReconcile.test_consecutive_identical_error_early_stop_and_oom_resource_aborted
+Exit-Code: 0
+Result: PASS
+--- STDOUT ---
+
+--- STDERR ---
+test_gate1_detects_oom_kill_exit_137 (tests.test_step2_snapshot_gate1_backend.TestStep2SnapshotGate1Backend.test_gate1_detects_oom_kill_exit_137) ... ok
+test_consecutive_identical_error_early_stop_and_oom_resource_aborted (tests.test_step4_state_machine_scheduler_reconcile.TestStep4StateMachineSchedulerReconcile.test_consecutive_identical_error_early_stop_and_oom_resource_aborted) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 2.096s
+
+OK
+

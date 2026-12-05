@@ -1,0 +1,17 @@
+AT-ID: AT-03
+Description: Hidden Test physical isolation & immediate temp cleanup (Agy portion)
+Started-UTC: 2026-12-05T09:41:19Z
+Finished-UTC: 2026-12-05T09:41:20Z
+Command: /usr/bin/python3 -m unittest -v tests.test_step5_evaluator_preflight_report.TestStep5EvaluatorPreflightReport.test_at03_and_at09_isolation_separation_fp_and_fn_reporting
+Exit-Code: 0
+Result: PASS
+--- STDOUT ---
+
+--- STDERR ---
+test_at03_and_at09_isolation_separation_fp_and_fn_reporting (tests.test_step5_evaluator_preflight_report.TestStep5EvaluatorPreflightReport.test_at03_and_at09_isolation_separation_fp_and_fn_reporting) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 1.392s
+
+OK
+

@@ -1,0 +1,17 @@
+AT-ID: AT-14
+Description: Backup restore & tampered ledger_git_sha Fail-Closed halt (Agy complete)
+Started-UTC: 2026-12-05T09:41:33Z
+Finished-UTC: 2026-12-05T09:41:33Z
+Command: /usr/bin/python3 -m unittest -v tests.test_step1_persistence_and_backup.TestStep1PersistenceAndBackup.test_two_phase_sync_backup_restore_and_fail_closed
+Exit-Code: 0
+Result: PASS
+--- STDOUT ---
+
+--- STDERR ---
+test_two_phase_sync_backup_restore_and_fail_closed (tests.test_step1_persistence_and_backup.TestStep1PersistenceAndBackup.test_two_phase_sync_backup_restore_and_fail_closed) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.458s
+
+OK
+

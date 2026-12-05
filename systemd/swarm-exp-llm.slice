@@ -1,0 +1,18 @@
+# Experimental Strata Engine Slice Template for EVO-X3
+# Reference: DESIGN.md Section 2, DEPLOYMENT.md Section 1.2
+# IMPORTANT:
+# - Deploy ONLY on EVO-X3 by Muse during actual hardware deployment.
+# - NEVER modify or overwrite existing production priority memory guard units.
+# - OS-usable RAM on EVO-X3 is ~61.4 GiB; this slice caps experimental LLM at 30.0 GiB.
+# - Place service unit inside this slice with OOMScoreAdjust=500 so experimental
+#   workloads are reclaimed before any existing production service.
+
+[Unit]
+Description=Swarm Phase 1 Experimental Strata LLM Slice (Subordinate to Production Guard)
+Before=slices.target
+
+[Slice]
+MemoryAccounting=yes
+MemoryHigh=28G
+MemoryMax=30G
+MemorySwapMax=0

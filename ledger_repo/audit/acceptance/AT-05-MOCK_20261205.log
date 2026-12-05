@@ -1,0 +1,17 @@
+AT-ID: AT-05-MOCK
+Description: Hidden Test pre-flight logic verification on mock fixture (real CAL/EVAL tasks delegated to Muse)
+Started-UTC: 2026-12-05T09:41:22Z
+Finished-UTC: 2026-12-05T09:41:23Z
+Command: /usr/bin/python3 -m unittest -v tests.test_step5_evaluator_preflight_report.TestStep5EvaluatorPreflightReport.test_at05_hidden_preflight_valid_and_invalid_cases
+Exit-Code: 0
+Result: PASS
+--- STDOUT ---
+
+--- STDERR ---
+test_at05_hidden_preflight_valid_and_invalid_cases (tests.test_step5_evaluator_preflight_report.TestStep5EvaluatorPreflightReport.test_at05_hidden_preflight_valid_and_invalid_cases) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 1.305s
+
+OK
+

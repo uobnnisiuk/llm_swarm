@@ -1,0 +1,17 @@
+AT-ID: AT-04
+Description: Protected path rejection incl. untracked additions - exit code 10 (Agy complete)
+Started-UTC: 2026-12-05T09:41:20Z
+Finished-UTC: 2026-12-05T09:41:22Z
+Command: /usr/bin/python3 -m unittest -v tests.test_step2_snapshot_gate1_backend.TestStep2SnapshotGate1Backend.test_at04_protected_paths_all_four_patterns_and_shell_script
+Exit-Code: 0
+Result: PASS
+--- STDOUT ---
+
+--- STDERR ---
+test_at04_protected_paths_all_four_patterns_and_shell_script (tests.test_step2_snapshot_gate1_backend.TestStep2SnapshotGate1Backend.test_at04_protected_paths_all_four_patterns_and_shell_script) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 1.522s
+
+OK
+

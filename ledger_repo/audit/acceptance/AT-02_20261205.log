@@ -1,0 +1,19 @@
+AT-ID: AT-02
+Description: Git history stripping & leakage prevention (Agy portion + read-only CAL-01/CAL-02 strip verify)
+Started-UTC: 2026-12-05T09:41:15Z
+Finished-UTC: 2026-12-05T09:41:19Z
+Command: /usr/bin/python3 -m unittest -v tests.test_step2_snapshot_gate1_backend.TestStep2SnapshotGate1Backend.test_at02_snapshot_stripping_and_leakage_scan tests.test_step6_syntax_and_at01_audit.TestStep6SyntaxAndAT01Audit.test_at02_real_readonly_cal_commits_strip_history_cleanly
+Exit-Code: 0
+Result: PASS
+--- STDOUT ---
+
+--- STDERR ---
+test_at02_snapshot_stripping_and_leakage_scan (tests.test_step2_snapshot_gate1_backend.TestStep2SnapshotGate1Backend.test_at02_snapshot_stripping_and_leakage_scan) ... ok
+test_at02_real_readonly_cal_commits_strip_history_cleanly (tests.test_step6_syntax_and_at01_audit.TestStep6SyntaxAndAT01Audit.test_at02_real_readonly_cal_commits_strip_history_cleanly)
+If read-only footprint-sim repo is present locally, verify CAL-01/CAL-02 stripping. ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 2.939s
+
+OK
+

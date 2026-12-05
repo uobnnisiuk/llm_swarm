@@ -1,0 +1,39 @@
+# Node & Path Configuration Template (Externalized per AGENTS.md 2.1.2)
+# Override per environment (local test vs K8 Plus / EVO-X3 / Mac mini M4 deployment).
+# Production repository uobnnisiuk/footprint-sim MUST NEVER be configured as a write target.
+
+control_plane:
+  base_dir: "/opt/swarm-p1"
+  db_path: "/opt/swarm-p1/state/swarm.db"
+  ledger_repo_dir: "/opt/swarm-p1/ledger_repo"
+  hidden_assets_dir: "/opt/swarm-p1/hidden_assets" # Permission 0700, admin-only
+  protected_paths_file: "/opt/swarm-p1/config/protected_paths.txt"
+  gate1_profiles_dir: "/opt/swarm-p1/config/gate1_profiles"
+
+compute_plane_mode_a:
+  host: "evo-x3"
+  container_runtime: "docker" # or "podman"
+  dotnet_image: "mcr.microsoft.com/dotnet/sdk:8.0"
+  nuget_cache_dir: "/srv/swarm-worker/nuget_cache" # Mounted :ro inside container
+  snapshots_dir: "/srv/swarm-worker/snapshots"
+  workdirs_root: "/srv/swarm-worker/workdirs"
+  strata_endpoint: "http://evo-x3:8080/v1/chat/completions"
+  strata_model_id: "qwen4-35b-a3b-q4_k_m"
+  os_ram_limit_gib: 61.4
+  msbuild_max_cpu_count: 2
+
+compute_plane_mode_b:
+  host: "k8-plus"
+  ssh_target: "" # Empty means local execution on K8 Plus; set user@host for remote SSH execution
+  container_runtime: "docker" # or "podman"
+  dotnet_image: "mcr.microsoft.com/dotnet/sdk:8.0"
+  nuget_cache_dir: "/opt/swarm-p1/nuget_cache"
+  snapshots_dir: "/opt/swarm-p1/snapshots"
+  workdirs_root: "/opt/swarm-p1/workdirs"
+  msbuild_max_cpu_count: 2
+
+gateway_and_backup:
+  isolated_github_repo: "" # MUST be an isolated Private repo; NEVER uobnnisiuk/footprint-sim
+  backup_git_mirror_remote: "" # e.g., swarm@mac-mini-m4:/Users/swarm/backups/ledger_repo.git
+  backup_sqlite_rsync_target: "" # e.g., swarm@mac-mini-m4:/Users/swarm/backups/sqlite_snapshots/
+  review_request_label: "swarm-review-requested"

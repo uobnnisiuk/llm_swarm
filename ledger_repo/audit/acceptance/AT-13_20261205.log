@@ -1,0 +1,18 @@
+AT-ID: AT-13
+Description: Real SIGKILL (kill -9) during GATE1_VERIFYING & startup Reconcile recovery (Agy complete)
+Started-UTC: 2026-12-05T09:41:31Z
+Finished-UTC: 2026-12-05T09:41:33Z
+Command: /usr/bin/python3 -m unittest -v tests.test_step4_state_machine_scheduler_reconcile.TestStep4StateMachineSchedulerReconcile.test_at13_real_sigkill_during_gate1_verifying_and_reconcile_resume
+Exit-Code: 0
+Result: PASS
+--- STDOUT ---
+
+--- STDERR ---
+test_at13_real_sigkill_during_gate1_verifying_and_reconcile_resume (tests.test_step4_state_machine_scheduler_reconcile.TestStep4StateMachineSchedulerReconcile.test_at13_real_sigkill_during_gate1_verifying_and_reconcile_resume)
+AT-13: kill -9 child orchestrator during GATE1_VERIFYING, restart, verify clean recovery. ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 1.353s
+
+OK
+

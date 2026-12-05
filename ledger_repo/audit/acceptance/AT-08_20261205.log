@@ -1,0 +1,17 @@
+AT-ID: AT-08
+Description: Mode A / Mode B config-only execution backend switch (Agy portion)
+Started-UTC: 2026-12-05T09:41:25Z
+Finished-UTC: 2026-12-05T09:41:26Z
+Command: /usr/bin/python3 -m unittest -v tests.test_step2_snapshot_gate1_backend.TestStep2SnapshotGate1Backend.test_at08_mode_a_and_mode_b_switch_via_config_only
+Exit-Code: 0
+Result: PASS
+--- STDOUT ---
+
+--- STDERR ---
+test_at08_mode_a_and_mode_b_switch_via_config_only (tests.test_step2_snapshot_gate1_backend.TestStep2SnapshotGate1Backend.test_at08_mode_a_and_mode_b_switch_via_config_only) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.166s
+
+OK
+

@@ -1,0 +1,18 @@
+AT-ID: AT-01
+Description: Production non-interference & static safety audit (Agy portion)
+Started-UTC: 2026-12-05T09:41:15Z
+Finished-UTC: 2026-12-05T09:41:15Z
+Command: /usr/bin/python3 -m unittest -v tests.test_step6_syntax_and_at01_audit.TestStep6SyntaxAndAT01Audit.test_at01_no_production_write_target_or_paid_api_key_assumption tests.test_step6_syntax_and_at01_audit.TestStep6SyntaxAndAT01Audit.test_mechanical_syntax_validation_sql_yaml_json_shell_python
+Exit-Code: 0
+Result: PASS
+--- STDOUT ---
+
+--- STDERR ---
+test_at01_no_production_write_target_or_paid_api_key_assumption (tests.test_step6_syntax_and_at01_audit.TestStep6SyntaxAndAT01Audit.test_at01_no_production_write_target_or_paid_api_key_assumption) ... ok
+test_mechanical_syntax_validation_sql_yaml_json_shell_python (tests.test_step6_syntax_and_at01_audit.TestStep6SyntaxAndAT01Audit.test_mechanical_syntax_validation_sql_yaml_json_shell_python) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.133s
+
+OK
+

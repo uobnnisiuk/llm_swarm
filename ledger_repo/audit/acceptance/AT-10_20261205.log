@@ -1,0 +1,18 @@
+AT-ID: AT-10
+Description: Refutation evidence DB constraint & all metrics recording across 4 arms (Agy complete)
+Started-UTC: 2026-12-05T09:41:27Z
+Finished-UTC: 2026-12-05T09:41:31Z
+Command: /usr/bin/python3 -m unittest -v tests.test_step1_persistence_and_backup.TestStep1PersistenceAndBackup.test_claimed_refuted_requires_non_empty_evidence_ref tests.test_step4_state_machine_scheduler_reconcile.TestStep4StateMachineSchedulerReconcile.test_four_arms_e2e_and_at10_all_metrics_recorded
+Exit-Code: 0
+Result: PASS
+--- STDOUT ---
+
+--- STDERR ---
+test_claimed_refuted_requires_non_empty_evidence_ref (tests.test_step1_persistence_and_backup.TestStep1PersistenceAndBackup.test_claimed_refuted_requires_non_empty_evidence_ref) ... ok
+test_four_arms_e2e_and_at10_all_metrics_recorded (tests.test_step4_state_machine_scheduler_reconcile.TestStep4StateMachineSchedulerReconcile.test_four_arms_e2e_and_at10_all_metrics_recorded) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 3.741s
+
+OK
+

@@ -1,0 +1,17 @@
+AT-ID: AT-09
+Description: Verdict separation & rejected candidate evaluation FP/FN (Agy complete)
+Started-UTC: 2026-12-05T09:41:26Z
+Finished-UTC: 2026-12-05T09:41:27Z
+Command: /usr/bin/python3 -m unittest -v tests.test_step5_evaluator_preflight_report.TestStep5EvaluatorPreflightReport.test_at03_and_at09_isolation_separation_fp_and_fn_reporting
+Exit-Code: 0
+Result: PASS
+--- STDOUT ---
+
+--- STDERR ---
+test_at03_and_at09_isolation_separation_fp_and_fn_reporting (tests.test_step5_evaluator_preflight_report.TestStep5EvaluatorPreflightReport.test_at03_and_at09_isolation_separation_fp_and_fn_reporting) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 1.387s
+
+OK
+
