@@ -21,6 +21,7 @@ AGY_ACCEPTANCE_MATRIX: list[tuple[str, str, list[str]]] = [
         "Production non-interference & static safety audit (Agy portion)",
         [
             "tests.test_step6_syntax_and_at01_audit.TestStep6SyntaxAndAT01Audit.test_at01_no_production_write_target_or_paid_api_key_assumption",
+            "tests.test_step6_syntax_and_at01_audit.TestStep6SyntaxAndAT01Audit.test_at01_no_forbidden_leak_tokens",
             "tests.test_step6_syntax_and_at01_audit.TestStep6SyntaxAndAT01Audit.test_mechanical_syntax_validation_sql_yaml_json_shell_python",
         ],
     ),

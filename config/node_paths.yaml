@@ -9,6 +9,7 @@ control_plane:
   hidden_assets_dir: "/opt/swarm-p1/hidden_assets" # Permission 0700, admin-only
   protected_paths_file: "/opt/swarm-p1/config/protected_paths.txt"
   gate1_profiles_dir: "/opt/swarm-p1/config/gate1_profiles"
+  readonly_source_repo: "" # Optional local read-only mirror path for AT-02 snapshot stripping tests; NEVER a write target
 
 compute_plane_mode_a:
   host: "evo-x3"

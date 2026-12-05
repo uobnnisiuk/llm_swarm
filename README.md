@@ -78,3 +78,14 @@ pytest -v
 # Agy完結分の受入試験証跡ログ生成:
 python3 scripts/run_acceptance_suite.py
 ```
+
+### Step 6 非公開監査設定（任意）
+
+`tests/test_step6_syntax_and_at01_audit.py` のうち非公開情報・ローカルミラーに依存する2検査は、リポジトリ外の設定から読み込む方式となっている。
+
+* **禁止リークトークン検査（`test_at01_no_forbidden_leak_tokens`）**
+  * 参照優先順：① 環境変数 `SWARM_FORBIDDEN_LEAK_TOKENS`（カンマ／改行区切り） → ② 環境変数 `SWARM_FORBIDDEN_LEAK_TOKENS_FILE` → ③ `~/.config/swarm-phase1/forbidden_leak_tokens.{yaml,yml,txt}`
+  * 非公開設定が無い環境では理由を表示してスキップされ、他のテストは通常どおり実行される。環境変数で明示指定されたファイルが存在しない／不正な場合は失敗（FAIL）する。
+* **読み取り専用リポジトリ履歴剥離検査（`test_at02_real_readonly_cal_commits_strip_history_cleanly`）**
+  * 参照優先順：① 環境変数 `SWARM_READONLY_SOURCE_REPO` → ② `SWARM_NODE_PATHS_FILE`（未指定時は `config/node_paths.yaml`）の `control_plane.readonly_source_repo`
+  * 未設定または指定パスに `.git` が存在しない環境では理由を表示してスキップされる。
