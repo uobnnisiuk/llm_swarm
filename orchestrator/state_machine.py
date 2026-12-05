@@ -15,7 +15,11 @@ from typing import Any, Callable
 from orchestrator.cloud_review_client import CloudReviewClient, RemoteComment
 from orchestrator.db import SwarmDB, utc_now_iso
 from orchestrator.gate1_runner import Gate1Result, Gate1Runner, extract_candidate_patch
-from orchestrator.idempotency import FatalExternalError, TransientExternalError
+from orchestrator.idempotency import (
+    FatalExternalError,
+    TransientExternalError,
+    extract_idem_marker,
+)
 from orchestrator.llm_client import GenerationRequest, GenerationResponse, LocalLLMClient, LocalLLMResourceError
 from orchestrator.models import (
     AgentVerdict,
@@ -446,13 +450,15 @@ class RunStateMachine:
                     spec_summary=spec_text,
                     head_branch=f"swarm/{run_id}",
                 )
-                self.cloud_client.post_review_request(
+                review_request_comment_id = self.cloud_client.post_review_request(
                     run_id=run_id,
                     pr_id=pr_id,
                     candidate=chosen_cand,
                     patch_text=chosen_patch_text,
                     reason=f"iter-{iteration_no}",
                 )
+                if review_request_comment_id:
+                    seen_comment_ids.add(review_request_comment_id)
 
                 # Poll / await cloud reviewer comment (supporting STALE_HASH re-review & format repair)
                 gate2_outcome = self._await_gate2_decision(
@@ -579,11 +585,14 @@ class RunStateMachine:
             reviewer_comments = [
                 c
                 for c in comments
-                if c.author != "swarm-orchestrator" and c.comment_id not in seen_comment_ids
+                if c.comment_id not in seen_comment_ids
+                and extract_idem_marker(c.body) is None
             ]
 
             for c in reviewer_comments:
                 seen_comment_ids.add(c.comment_id)
+                if not self.cloud_client.is_authorized_reviewer(c.author):
+                    continue
                 elapsed_wait = round(time.monotonic() - wait_start, 4)
                 outcome = self.cloud_client.evaluate_review_comment(
                     run_id=run_id,
@@ -591,6 +600,8 @@ class RunStateMachine:
                     comment=c,
                     wait_time_sec=elapsed_wait,
                 )
+                if not outcome.is_authorized:
+                    continue
                 if outcome.parsed_review and outcome.parsed_review.token_usage_available:
                     metrics["cloud_prompt_tokens"] += outcome.parsed_review.prompt_tokens
                     metrics["cloud_completion_tokens"] += outcome.parsed_review.completion_tokens
@@ -608,13 +619,15 @@ class RunStateMachine:
                             "status": "BLOCKED_EXTERNAL",
                             "reason": f"Cloud review YAML format errors exceeded limit ({max_format_repairs})",
                         }
-                    self.cloud_client.post_format_repair_request(
+                    repair_comment_id = self.cloud_client.post_format_repair_request(
                         run_id=run_id,
                         pr_id=pr_id,
                         candidate=candidate,
                         attempt_no=format_repairs,
                         error_detail=outcome.format_error,
                     )
+                    if repair_comment_id:
+                        seen_comment_ids.add(repair_comment_id)
                     continue
 
                 if outcome.gate2_decision == Gate2Decision.STALE_HASH:
@@ -625,13 +638,22 @@ class RunStateMachine:
                             "status": "BLOCKED_EXTERNAL",
                             "reason": "Repeated STALE_HASH reviews; cannot obtain review for current patch",
                         }
-                    self.cloud_client.post_review_request(
+                    rereview_comment_id = self.cloud_client.post_review_request(
                         run_id=run_id,
                         pr_id=pr_id,
                         candidate=candidate,
                         patch_text=patch_text,
                         reason=f"stale-hash-rereview-{stale_retries}",
                     )
+                    if rereview_comment_id:
+                        seen_comment_ids.add(rereview_comment_id)
+                    continue
+
+                if outcome.gate2_decision not in (
+                    Gate2Decision.APPROVED,
+                    Gate2Decision.REQUEST_CHANGES,
+                    Gate2Decision.REFUTE_HYPOTHESIS,
+                ):
                     continue
 
                 # Valid hash-matched decision!
@@ -650,7 +672,7 @@ class RunStateMachine:
                     "status": "BLOCKED_EXTERNAL",
                     "reason": "No further reviewer comments available in mock transport",
                 }
-            time.sleep(min(poll_interval, 1.0))
+            time.sleep(poll_interval)
 
 
 def _apply_file_edits(workdir: Path, file_edits: dict[str, str]) -> None:

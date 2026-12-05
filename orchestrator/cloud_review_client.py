@@ -10,6 +10,7 @@ import abc
 import json
 import re
 import subprocess
+import unicodedata
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,8 +30,12 @@ from orchestrator.idempotency import (
 from orchestrator.models import CandidateRecord, CloudReviewRecord, Gate2Decision
 
 YAML_FENCE_RE = re.compile(r"```ya?ml\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+STRICT_FIELD_FORBIDDEN_RE = re.compile(r"[\s\x00-\x1f\x7f-\x9f]")
 VALID_REVIEW_DECISIONS = frozenset({"APPROVE", "REQUEST_CHANGES", "REFUTE_HYPOTHESIS"})
 VALID_CONFIDENCES = frozenset({"high", "medium", "low"})
+DEFAULT_REVIEWER_ALLOWLIST_PATH = (
+    Path(__file__).resolve().parent.parent / "config" / "reviewer_allowlist.yaml"
+)
 
 
 class ReviewFormatError(ValueError):
@@ -58,6 +63,7 @@ class ParsedCloudReview:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     token_usage_available: bool = False
+    evidence: Any = None
 
 
 @dataclass
@@ -70,6 +76,109 @@ class ReviewEvaluationOutcome:
     format_error: str | None = None
     feedback_summary: str = ""
     evidence_ref: str | None = None
+    is_authorized: bool = True
+
+
+def _has_forbidden_strict_chars(value: str) -> bool:
+    if STRICT_FIELD_FORBIDDEN_RE.search(value):
+        return True
+    return any(unicodedata.category(ch).startswith("C") for ch in value)
+
+
+def _validate_strict_token_field(field_name: str, value: Any) -> str:
+    """Reject non-string, empty, or whitespace/tab/newline/control-char tainted fields (SR-05)."""
+    if not isinstance(value, str):
+        raise ReviewFormatError(f"Field {field_name!r} must be a string")
+    if not value:
+        raise ReviewFormatError(f"Field {field_name!r} must not be empty")
+    if _has_forbidden_strict_chars(value):
+        raise ReviewFormatError(
+            f"Field {field_name!r} contains forbidden whitespace or control characters: {value!r}"
+        )
+    return value
+
+
+def _is_valid_evidence_text(value: Any) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    return not any(
+        unicodedata.category(ch).startswith("C") and ch not in ("\n", "\r", "\t")
+        for ch in value
+    )
+
+
+def _is_valid_evidence_mapping(value: Any) -> bool:
+    if not isinstance(value, dict) or not value:
+        return False
+    has_nonempty_val = False
+    for k, v in value.items():
+        if not isinstance(k, str) or not k.strip():
+            return False
+        if _is_valid_evidence_text(v):
+            has_nonempty_val = True
+        elif isinstance(v, list) and v and all(_is_valid_evidence_text(x) for x in v):
+            has_nonempty_val = True
+        elif isinstance(v, dict) and _is_valid_evidence_mapping(v):
+            has_nonempty_val = True
+        elif v is None or v == "" or v == [] or v == {}:
+            continue
+        else:
+            return False
+    return has_nonempty_val
+
+
+def _validate_refute_evidence(data: dict[str, Any], findings: list[dict[str, Any]]) -> Any:
+    """Validate structural presence of evidence for REFUTE_HYPOTHESIS (CG-04)."""
+    if "evidence" in data:
+        ev = data["evidence"]
+        if _is_valid_evidence_text(ev):
+            return ev
+        if isinstance(ev, list) and len(ev) > 0:
+            if all(
+                _is_valid_evidence_text(item) or _is_valid_evidence_mapping(item)
+                for item in ev
+            ):
+                return ev
+            raise ReviewFormatError(
+                "REFUTE_HYPOTHESIS 'evidence' list contains empty or structurally invalid items"
+            )
+        if _is_valid_evidence_mapping(ev):
+            return ev
+        raise ReviewFormatError(
+            "REFUTE_HYPOTHESIS requires non-empty structurally valid 'evidence'"
+        )
+
+    finding_evidence = [
+        f["counterexample_or_evidence"]
+        for f in findings
+        if _is_valid_evidence_text(f.get("counterexample_or_evidence"))
+    ]
+    if finding_evidence:
+        return finding_evidence
+
+    raise ReviewFormatError(
+        "REFUTE_HYPOTHESIS requires non-empty 'evidence' field"
+    )
+
+
+def load_reviewer_allowlist(path: Path) -> dict[str, str]:
+    """Load authorized Gate 2 reviewer login -> model_id mapping from YAML (CG-04)."""
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected YAML mapping in reviewer allowlist: {path}")
+    reviewers = raw.get("reviewers")
+    if reviewers is None:
+        return {}
+    if not isinstance(reviewers, dict):
+        raise ValueError(f"'reviewers' must be a mapping in reviewer allowlist: {path}")
+    allowlist: dict[str, str] = {}
+    for login, model_id in reviewers.items():
+        if not isinstance(login, str) or not login or _has_forbidden_strict_chars(login):
+            raise ValueError(f"Invalid reviewer login in {path}: {login!r}")
+        if not isinstance(model_id, str) or not model_id or _has_forbidden_strict_chars(model_id):
+            raise ValueError(f"Invalid reviewer model_id for {login!r} in {path}: {model_id!r}")
+        allowlist[login] = model_id
+    return allowlist
 
 
 def parse_structured_review_yaml(comment_body: str) -> ParsedCloudReview:
@@ -93,18 +202,29 @@ def parse_structured_review_yaml(comment_body: str) -> ParsedCloudReview:
         "decision",
         "confidence",
     )
-    missing = [k for k in required if not data.get(k)]
+    missing = [k for k in required if k not in data or data[k] is None or data[k] == ""]
     if missing:
         raise ReviewFormatError(f"Missing required review fields: {missing}")
 
-    if str(data["schema_version"]) != "v1":
-        raise ReviewFormatError(f"Unsupported schema_version: {data['schema_version']!r}")
+    schema_version = _validate_strict_token_field("schema_version", data["schema_version"])
+    if schema_version != "v1":
+        raise ReviewFormatError(f"Unsupported schema_version: {schema_version!r}")
 
-    decision = str(data["decision"]).strip()
+    target_candidate_id = _validate_strict_token_field(
+        "target_candidate_id", data["target_candidate_id"]
+    )
+    target_patch_sha256 = _validate_strict_token_field(
+        "target_patch_sha256", data["target_patch_sha256"]
+    ).lower()
+    reviewer_model_id = _validate_strict_token_field(
+        "reviewer_model_id", data["reviewer_model_id"]
+    )
+
+    decision = _validate_strict_token_field("decision", data["decision"])
     if decision not in VALID_REVIEW_DECISIONS:
         raise ReviewFormatError(f"Invalid decision: {decision!r}")
 
-    confidence = str(data["confidence"]).strip().lower()
+    confidence = _validate_strict_token_field("confidence", data["confidence"]).lower()
     if confidence not in VALID_CONFIDENCES:
         raise ReviewFormatError(f"Invalid confidence: {confidence!r}")
 
@@ -113,6 +233,11 @@ def parse_structured_review_yaml(comment_body: str) -> ParsedCloudReview:
         findings = []
     if not isinstance(findings, list):
         raise ReviewFormatError("'findings' must be a list")
+    parsed_findings: list[dict[str, Any]] = []
+    for item in findings:
+        if not isinstance(item, dict):
+            raise ReviewFormatError("'findings' items must be mappings")
+        parsed_findings.append(dict(item))
 
     unresolved = data.get("unresolved_questions")
     if unresolved is None:
@@ -120,25 +245,42 @@ def parse_structured_review_yaml(comment_body: str) -> ParsedCloudReview:
     if not isinstance(unresolved, list):
         raise ReviewFormatError("'unresolved_questions' must be a list")
 
-    usage = data.get("token_usage") or {}
-    token_avail = isinstance(usage, dict) and (
-        "prompt_tokens" in usage or "completion_tokens" in usage
-    )
-    prompt_tokens = int(usage.get("prompt_tokens", 0)) if token_avail else 0
-    completion_tokens = int(usage.get("completion_tokens", 0)) if token_avail else 0
+    usage = data.get("token_usage")
+    if usage is not None and not isinstance(usage, dict):
+        raise ReviewFormatError("'token_usage' must be a mapping")
+    usage = usage or {}
+    token_avail = "prompt_tokens" in usage or "completion_tokens" in usage
+    if token_avail:
+        raw_pt = usage.get("prompt_tokens", 0)
+        raw_ct = usage.get("completion_tokens", 0)
+        if isinstance(raw_pt, bool) or isinstance(raw_ct, bool):
+            raise ReviewFormatError("'token_usage' values must be integers")
+        try:
+            prompt_tokens = int(raw_pt)
+            completion_tokens = int(raw_ct)
+        except (TypeError, ValueError) as exc:
+            raise ReviewFormatError(f"Invalid 'token_usage' values: {exc}") from exc
+    else:
+        prompt_tokens = 0
+        completion_tokens = 0
+
+    evidence: Any = data.get("evidence")
+    if decision == "REFUTE_HYPOTHESIS":
+        evidence = _validate_refute_evidence(data, parsed_findings)
 
     return ParsedCloudReview(
         schema_version="v1",
-        target_candidate_id=str(data["target_candidate_id"]).strip(),
-        target_patch_sha256=str(data["target_patch_sha256"]).strip().lower(),
-        reviewer_model_id=str(data["reviewer_model_id"]).strip(),
+        target_candidate_id=target_candidate_id,
+        target_patch_sha256=target_patch_sha256,
+        reviewer_model_id=reviewer_model_id,
         decision=decision,
         confidence=confidence,
-        findings=[dict(f) for f in findings if isinstance(f, dict)],
+        findings=parsed_findings,
         unresolved_questions=[str(q) for q in unresolved],
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         token_usage_available=token_avail,
+        evidence=evidence,
     )
 
 
@@ -329,12 +471,25 @@ class CloudReviewClient:
         ledger_repo_dir: Path,
         *,
         review_label: str = "swarm-review-requested",
+        reviewer_allowlist: dict[str, str] | None = None,
+        reviewer_allowlist_path: Path | None = None,
     ) -> None:
         self.db = db
         self.transport = transport
         self.ledger_repo_dir = Path(ledger_repo_dir)
         self.review_label = review_label
         self.idem = IdempotentOpExecutor(db)
+        if reviewer_allowlist is not None:
+            self.reviewer_allowlist: dict[str, str] = dict(reviewer_allowlist)
+        elif reviewer_allowlist_path is not None:
+            self.reviewer_allowlist = load_reviewer_allowlist(Path(reviewer_allowlist_path))
+        elif DEFAULT_REVIEWER_ALLOWLIST_PATH.exists():
+            self.reviewer_allowlist = load_reviewer_allowlist(DEFAULT_REVIEWER_ALLOWLIST_PATH)
+        else:
+            self.reviewer_allowlist = {}
+
+    def is_authorized_reviewer(self, author: str) -> bool:
+        return author in self.reviewer_allowlist
 
     def ensure_review_pr(
         self,
@@ -456,7 +611,16 @@ class CloudReviewClient:
         comment: RemoteComment,
         wait_time_sec: float = 0.0,
     ) -> ReviewEvaluationOutcome:
-        """Parse a reviewer comment, enforce strict patch_sha256 binding, and record in SQLite."""
+        """Parse a reviewer comment, enforce allowlist and strict candidate_id + patch_sha256 binding."""
+        expected_model_id = self.reviewer_allowlist.get(comment.author)
+        if expected_model_id is None:
+            return ReviewEvaluationOutcome(
+                gate2_decision=Gate2Decision.ERROR,
+                is_hash_valid=False,
+                is_authorized=False,
+                feedback_summary=f"Unauthorized reviewer login: {comment.author!r}",
+            )
+
         try:
             parsed = parse_structured_review_yaml(comment.body)
         except ReviewFormatError as exc:
@@ -467,23 +631,37 @@ class CloudReviewClient:
                 feedback_summary=f"Malformed reviewer YAML: {exc}",
             )
 
+        if parsed.reviewer_model_id != expected_model_id:
+            return ReviewEvaluationOutcome(
+                gate2_decision=Gate2Decision.ERROR,
+                is_hash_valid=False,
+                is_authorized=False,
+                parsed_review=parsed,
+                feedback_summary=(
+                    f"Reviewer model mismatch for login {comment.author!r}: "
+                    f"reported {parsed.reviewer_model_id!r} != allowlist {expected_model_id!r}"
+                ),
+            )
+
         review_id = f"rev-{uuid.uuid4().hex[:12]}"
         reviews_dir = self.ledger_repo_dir / "reviews"
         reviews_dir.mkdir(parents=True, exist_ok=True)
         raw_rel = f"reviews/{review_id}.md"
         (self.ledger_repo_dir / raw_rel).write_text(comment.body, encoding="utf-8")
 
-        # Strict patch SHA-256 verification (DESIGN.md 6.2 & AT-11)
-        is_hash_valid = (
+        # Strict candidate_id + patch SHA-256 verification (DESIGN.md 6.2, AT-11, CG-04)
+        is_candidate_valid = parsed.target_candidate_id == candidate.candidate_id
+        is_patch_hash_valid = (
             parsed.target_patch_sha256 == candidate.patch_sha256.lower()
         )
+        is_hash_valid = is_candidate_valid and is_patch_hash_valid
 
         record = CloudReviewRecord(
             review_id=review_id,
             run_id=run_id,
             candidate_id=candidate.candidate_id,
             reviewed_patch_sha256=parsed.target_patch_sha256,
-            reviewer_model_id=parsed.reviewer_model_id,
+            reviewer_model_id=expected_model_id,
             decision=parsed.decision,
             confidence=parsed.confidence,
             remote_comment_id=comment.comment_id,
@@ -495,14 +673,21 @@ class CloudReviewClient:
         self.db.insert_cloud_review(record)
 
         if not is_hash_valid:
-            # Unconditionally invalidate stale approval/review and demand re-review
+            # Unconditionally invalidate stale/mismatched approval/review and demand re-review
+            mismatch_parts: list[str] = []
+            if not is_candidate_valid:
+                mismatch_parts.append(
+                    f"candidate {parsed.target_candidate_id} != current {candidate.candidate_id}"
+                )
+            if not is_patch_hash_valid:
+                mismatch_parts.append(
+                    f"reviewed {parsed.target_patch_sha256[:12]} != current {candidate.patch_sha256[:12]}"
+                )
+            mismatch_detail = "; ".join(mismatch_parts)
             self.db.update_candidate_disposition(
                 candidate.candidate_id,
                 gate2_decision=Gate2Decision.STALE_HASH.value,
-                rejection_reason=(
-                    f"STALE_HASH: reviewed {parsed.target_patch_sha256[:12]} "
-                    f"!= current {candidate.patch_sha256[:12]}"
-                ),
+                rejection_reason=f"STALE_HASH: {mismatch_detail}",
             )
             return ReviewEvaluationOutcome(
                 gate2_decision=Gate2Decision.STALE_HASH,
@@ -511,8 +696,8 @@ class CloudReviewClient:
                 parsed_review=parsed,
                 requires_rereview=True,
                 feedback_summary=(
-                    f"Stale patch hash ({parsed.target_patch_sha256[:12]}); "
-                    f"re-review required for {candidate.patch_sha256[:12]}"
+                    f"Stale/mismatched target ({mismatch_detail}); "
+                    f"re-review required for {candidate.candidate_id} ({candidate.patch_sha256[:12]})"
                 ),
             )
 

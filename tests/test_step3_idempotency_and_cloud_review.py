@@ -231,7 +231,7 @@ class TestStep3IdempotencyAndCloudReview(unittest.TestCase):
         client = CloudReviewClient(self.db, transport, self.ledger_dir)
         bad = RemoteComment(
             comment_id="bad-1",
-            author="reviewer",
+            author="gemini-task-agent",
             body="Looks good to me! Ship it!",
             created_at=utc_now_iso(),
         )

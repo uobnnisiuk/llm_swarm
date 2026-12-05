@@ -1,0 +1,8 @@
+# Gate 2 Cloud Reviewer Allowlist (CG-04)
+# Maps authorized GitHub account login -> canonical reviewer_model_id.
+# Only PR comments authored by a login listed here are accepted as Gate 2 reviews.
+# The recorded reviewer_model_id is taken from this allowlist rather than self-reported YAML.
+# Update with the actual authorized GitHub logins before Stage A / production runs.
+
+reviewers:
+  gemini-task-agent: "gemini-task-agent"
