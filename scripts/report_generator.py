@@ -70,8 +70,13 @@ METRIC_DEFINITIONS: dict[str, str] = {
 }
 
 
-def _summarize_optional_int(values: list[int | None]) -> dict[str, Any]:
-    """Summarize integer measurements while keeping missing (None) distinct from observed 0."""
+def _summarize_optional_int(
+    values: list[int | None],
+    not_applicable_count: int = 0,
+) -> dict[str, Any]:
+    """Summarize integer measurements while keeping missing (None) and N/A distinct from observed 0."""
+    if not_applicable_count < 0:
+        raise ValueError("not_applicable_count must be >= 0")
     denom = len(values)
     observed = [v for v in values if v is not None]
     obs_count = len(observed)
@@ -81,6 +86,7 @@ def _summarize_optional_int(values: list[int | None]) -> dict[str, Any]:
         "mean": round(sum(observed) / obs_count, 4) if obs_count > 0 else None,
         "observed_count": obs_count,
         "missing_count": miss_count,
+        "not_applicable_count": not_applicable_count,
         "denominator": denom,
         "coverage": round(obs_count / denom, 4) if denom > 0 else None,
     }
@@ -270,8 +276,12 @@ def compute_split_report(
 
         local_pt_summary = _summarize_optional_int(local_pt_values)
         local_ct_summary = _summarize_optional_int(local_ct_values)
-        cloud_pt_summary = _summarize_optional_int(cloud_pt_values)
-        cloud_ct_summary = _summarize_optional_int(cloud_ct_values)
+        if arm.uses_cloud:
+            cloud_pt_summary = _summarize_optional_int(cloud_pt_values)
+            cloud_ct_summary = _summarize_optional_int(cloud_ct_values)
+        else:
+            cloud_pt_summary = _summarize_optional_int([], not_applicable_count=len(arm_runs))
+            cloud_ct_summary = _summarize_optional_int([], not_applicable_count=len(arm_runs))
 
         false_acceptance_rate = (
             round(fp_count / evaluated_accepted_count, 4)
@@ -482,7 +492,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             "## Resource & Operational Metrics",
             "",
             "- **Slot-Seconds (スロット秒)** (`gpu_occupancy_sec`): sum of per-slot inference request elapsed times across parallel slots; NOT physical GPU utilization.",
-            "- **Tokens**: `NULL` indicates missing measurements (never coerced to `0`); `cov` shows observed measurement coverage.",
+            "- **Tokens**: `NULL` indicates missing measurements (never coerced to `0`); runs in arms that never call a channel are counted as not applicable (N/A) and excluded from coverage; `cov` shows observed measurement coverage.",
             "",
             "| Arm | Wall Time (s) | Slot-Seconds (スロット秒) | Cloud Wait (s) | Local Tokens (P/C) | Cloud Tokens (P/C) | Retries |",
             "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",

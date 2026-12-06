@@ -48,7 +48,7 @@ class ProtectedPathViolation:
 class Gate1Result:
     passed: bool
     exit_code: int
-    duration_sec: float
+    duration_sec: float | None
     peak_rss_mib: float | None
     oom_killed: bool = False
     timed_out: bool = False

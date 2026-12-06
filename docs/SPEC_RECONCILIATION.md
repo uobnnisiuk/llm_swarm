@@ -116,3 +116,19 @@
   3. **ミラー書込ガード（整合性＋fast-forward）**：`check_mirror_refs_fast_forward` を追加し、`git ls-remote` で取得した既存ミラー refs がすべてローカルに同名で存在し、かつ各ローカル ref の祖先であることを確認する（新規空ミラーは許可し、不足オブジェクトがある場合は一時名前空間 `refs/swarm-mirror-check/*` へ fetch して判定後に `finally` で必ず削除する）。`sync_backups` はミラー push 前に `verify_integrity_fail_closed()` と `check_mirror_refs_fast_forward` を実行して失敗時に `LedgerIntegrityError` を送出し、`GenerationBackupManager._push_git_mirror` も `check_mirror_refs_fast_forward` 失敗時は push せず `(False, reason)` を返す。
   4. **バンドルの祖先一覧照合**：`stage_generation_bundle` が `git_head.json` に台帳 HEAD の全祖先 SHA 一覧（`ledger_ancestor_shas`: `git rev-list HEAD`）を記録し、`verify_bundle_directory` は同梱 `swarm.db` を読み取り専用で開いて `runs.ledger_git_sha` の非 NULL 値がすべて `ledger_ancestor_shas` に含まれることを検証する（DB 破損・テーブル欠損・一覧欠損・非包含 SHA はいずれも検証失敗）。
 * **留意点**：本修正の自動試験はローカル bare リポジトリによるオフライン再現で確認しており、実 .NET・Mac 実機ミラーでの確認は AT-14 の範囲で未実施である。
+
+### SR-15: トークン列の NULL 許容・部分欠測のラン単位 NULL 化・適用外と欠測の分離（SWARM-ADV-7）
+* **該当箇所**：`DESIGN.md` 第3節（L130-133 の `runs` テーブル `local_prompt_tokens` / `local_completion_tokens` / `cloud_prompt_tokens` / `cloud_completion_tokens` の `INTEGER NOT NULL DEFAULT 0`）、`state/schema.sql`（L51-54）、`orchestrator/state_machine.py`、`scripts/report_generator.py`、`docs/OPEN_ISSUES.md`（OI-07）
+* **理由**：
+  1. **トークン列の NULL 許容（DESIGN.md からの意図的逸脱）**：CG-06 G4 に基づき、トークン usage の欠測（未取得）と実測値 `0` を厳密に区別するため、`state/schema.sql` では4つのトークン列を `INTEGER`（NULL 許容）としている。
+  2. **部分欠測のラン単位 NULL 化**：同一ラン内で複数回のローカル生成またはクラウドレビューが行われ、一部だけ usage が欠測した場合に観測分だけを合算して非 NULL 値として保存すると、`report_generator.py` のラン単位カバレッジ集計で「100% 実測済み」と誤表示される（SWARM-ADV-7a）。
+  3. **適用外（N/A）と欠測の分離**：クラウドレビューを構造的に呼ばないアーム（`G1_SINGLE_NO_CLOUD` / `G3_MULTI_NO_CLOUD`）のクラウドトークンは欠測ではなく適用外であり、欠測数やカバレッジ分母に含めると実測カバレッジを歪める（SWARM-ADV-7b）。また、書込範囲違反で Gate 1 を未実施のまま却下した候補の `gate1_duration_sec` / `gate1_peak_rss_mib` に `0.0` を入れると実測 0 と混同するため `NULL` とする（SWARM-ADV-7c）。
+* **修正内容**：
+  1. `orchestrator/state_machine.py` でチャネル（`local` / `cloud`）ごとの呼び出し回数・欠測回数（`local_usage_calls`, `local_usage_missing`, `cloud_usage_calls`, `cloud_usage_missing`）を追跡し、usage が欠測した呼び出しごとに監査ログへ `token_usage_missing` イベント（観測できた側の値を含む）を記録する。
+  2. ラン内で1回でも usage が欠測したチャネル（`missing > 0`）については、DB（`runs`）および `claims/<run_id>.json` の `metrics` における当該チャネルの prompt/completion トークンを `NULL`（`None`）として保存する（選択肢 (i)）。あわせて `claims/<run_id>.json` に `token_usage_detail`（チャネルごとの `calls`, `missing`, `observed_prompt_tokens`, `observed_completion_tokens`, `partial_missing`）を記録し、観測できた分の合計と呼び出し内訳を後から参照できるようにする。
+  3. `scripts/report_generator.py` の `_summarize_optional_int` に `not_applicable_count` を追加し、クラウドレビューを使用しないアーム（`not arm.uses_cloud`）のクラウドチャネルは全ランを `not_applicable_count` に計上して `missing_count` とカバレッジ分母から除外する。
+  4. 書込範囲違反により Gate 1 未実施となった候補の `Gate1Result` は `duration_sec=None`, `peak_rss_mib=None` として `candidates` に `NULL` 保存する。
+* **不採用案とその理由**：
+  * **選択肢 (ii)（DB スキーマへの呼び出し単位カバレッジ列の追加）**：`runs` テーブルの schema 変更および既存マイグレーション／参照箇所への波及が大きく、Stage A 凍結前の変更範囲を超えるため不採用とした。
+* **元の設計へ戻す条件**：全経路（ローカルおよび全クラウドレビュー経路）で usage 取得が保証され、欠測と実測 `0` を区別する必要が無くなった場合に、`DESIGN.md` L130-133 の `INTEGER NOT NULL DEFAULT 0` へ戻すことができる。
+* **留意点（再開をまたいだ内訳カウンタの限界）**：既存の `runs` テーブル行には呼び出し単位の欠測内訳列を持たないため、クラッシュ等からの再開時に「保存済みトークン値がある過去呼び出しは usage あり」とは仮定せず、`*_usage_calls` / `*_usage_missing` カウンタは当該プロセスで観測した呼び出しのみを数える。再開をまたいだ完全な呼び出し履歴は監査ログ（`audit/<run_id>.jsonl`）を参照する。

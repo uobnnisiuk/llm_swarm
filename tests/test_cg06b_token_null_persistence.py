@@ -434,7 +434,7 @@ class TestCG06BTokenNullPersistence(unittest.TestCase):
         self.assertEqual(g2_tu["cloud_completion_tokens"]["missing_count"], 2)
         self.assertEqual(g2_tu["cloud_completion_tokens"]["coverage"], round(1 / 3, 4))
 
-        # G1: local observed 0 (cov 1.0), cloud missing (NULL, cov 0.0)
+        # G1: local observed 0 (cov 1.0), cloud not applicable (N/A, excluded from missing/coverage)
         g1_tu = report["arms"][Arm.G1_SINGLE_NO_CLOUD.value]["resources"]["token_usage"]
         self.assertEqual(g1_tu["local_prompt_tokens"]["total"], 0)
         self.assertEqual(g1_tu["local_prompt_tokens"]["observed_count"], 1)
@@ -444,13 +444,15 @@ class TestCG06BTokenNullPersistence(unittest.TestCase):
         self.assertIsNone(g1_tu["cloud_prompt_tokens"]["total"])
         self.assertIsNone(g1_tu["cloud_prompt_tokens"]["mean"])
         self.assertEqual(g1_tu["cloud_prompt_tokens"]["observed_count"], 0)
-        self.assertEqual(g1_tu["cloud_prompt_tokens"]["missing_count"], 1)
-        self.assertEqual(g1_tu["cloud_prompt_tokens"]["coverage"], 0.0)
+        self.assertEqual(g1_tu["cloud_prompt_tokens"]["missing_count"], 0)
+        self.assertEqual(g1_tu["cloud_prompt_tokens"]["not_applicable_count"], 1)
+        self.assertEqual(g1_tu["cloud_prompt_tokens"]["denominator"], 0)
+        self.assertIsNone(g1_tu["cloud_prompt_tokens"]["coverage"])
 
-        # Markdown report visibly distinguishes observed 0 from NULL
+        # Markdown report visibly distinguishes observed 0 from NULL/N/A
         md = render_markdown_report(report)
         self.assertIn("0/0 (cov 100.0%/100.0%)", md)
-        self.assertIn("NULL/NULL (cov 0.0%/0.0%)", md)
+        self.assertIn("NULL/NULL (cov N/A/N/A)", md)
 
 
 if __name__ == "__main__":

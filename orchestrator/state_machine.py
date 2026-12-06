@@ -132,14 +132,19 @@ class RunStateMachine:
             0.0, self.freeze_cfg.budgets.max_wall_time_per_run_sec - prior_wall
         )
 
-        # Cumulative metrics initialized from DB so resumed runs preserve counters
-        metrics = {
+        # Cumulative metrics initialized from DB so resumed runs preserve counters.
+        # Per-call usage counters track only calls observed in this process (SR-15).
+        metrics: dict[str, Any] = {
             "gpu_occupancy_sec": run.gpu_occupancy_sec,
             "cloud_wait_sec": run.cloud_wait_sec,
             "local_prompt_tokens": run.local_prompt_tokens,
             "local_completion_tokens": run.local_completion_tokens,
             "cloud_prompt_tokens": run.cloud_prompt_tokens,
             "cloud_completion_tokens": run.cloud_completion_tokens,
+            "local_usage_calls": 0,
+            "local_usage_missing": 0,
+            "cloud_usage_calls": 0,
+            "cloud_usage_missing": 0,
             "retry_count": run.retry_count,
         }
 
@@ -217,7 +222,36 @@ class RunStateMachine:
                     f"{self.freeze_cfg.budgets.max_wall_time_per_run_sec}"
                 )
 
+        def _effective_token_metrics() -> tuple[int | None, int | None, int | None, int | None]:
+            local_pt = None if metrics["local_usage_missing"] > 0 else metrics["local_prompt_tokens"]
+            local_ct = None if metrics["local_usage_missing"] > 0 else metrics["local_completion_tokens"]
+            cloud_pt = None if metrics["cloud_usage_missing"] > 0 else metrics["cloud_prompt_tokens"]
+            cloud_ct = None if metrics["cloud_usage_missing"] > 0 else metrics["cloud_completion_tokens"]
+            return local_pt, local_ct, cloud_pt, cloud_ct
+
+        def _channel_usage_detail(prefix: str) -> dict[str, Any]:
+            calls = int(metrics[f"{prefix}_usage_calls"])
+            missing = int(metrics[f"{prefix}_usage_missing"])
+            obs_pt = metrics[f"{prefix}_prompt_tokens"]
+            obs_ct = metrics[f"{prefix}_completion_tokens"]
+            partial_missing = missing > 0 and (
+                missing < calls or obs_pt is not None or obs_ct is not None
+            )
+            return {
+                "calls": calls,
+                "missing": missing,
+                "observed_prompt_tokens": obs_pt,
+                "observed_completion_tokens": obs_ct,
+                "partial_missing": partial_missing,
+            }
+
         def _transition(new_state: RunState, event: dict[str, Any], extra_paths: list[Path] | None = None, **updates: Any) -> None:
+            local_pt, local_ct, cloud_pt, cloud_ct = _effective_token_metrics()
+            self._clear_missing_run_token_columns(
+                run_id,
+                clear_local=metrics["local_usage_missing"] > 0,
+                clear_cloud=metrics["cloud_usage_missing"] > 0,
+            )
             self.sync.commit_state_transition(
                 run_id,
                 new_state=new_state.value,
@@ -226,10 +260,10 @@ class RunStateMachine:
                 wall_time_sec=_elapsed_wall(),
                 gpu_occupancy_sec=round(metrics["gpu_occupancy_sec"], 4),
                 cloud_wait_sec=round(metrics["cloud_wait_sec"], 4),
-                local_prompt_tokens=metrics["local_prompt_tokens"],
-                local_completion_tokens=metrics["local_completion_tokens"],
-                cloud_prompt_tokens=metrics["cloud_prompt_tokens"],
-                cloud_completion_tokens=metrics["cloud_completion_tokens"],
+                local_prompt_tokens=local_pt,
+                local_completion_tokens=local_ct,
+                cloud_prompt_tokens=cloud_pt,
+                cloud_completion_tokens=cloud_ct,
                 retry_count=metrics["retry_count"],
                 **updates,
             )
@@ -246,6 +280,7 @@ class RunStateMachine:
         ) -> RunRecord:
             finished_at = utc_now_iso()
             wall_sec = _elapsed_wall()
+            local_pt, local_ct, cloud_pt, cloud_ct = _effective_token_metrics()
             claim_payload = {
                 "schema_version": "claim-v1",
                 "run_id": run_id,
@@ -261,11 +296,15 @@ class RunStateMachine:
                     "wall_time_sec": wall_sec,
                     "gpu_occupancy_sec": round(metrics["gpu_occupancy_sec"], 4),
                     "cloud_wait_sec": round(metrics["cloud_wait_sec"], 4),
-                    "local_prompt_tokens": metrics["local_prompt_tokens"],
-                    "local_completion_tokens": metrics["local_completion_tokens"],
-                    "cloud_prompt_tokens": metrics["cloud_prompt_tokens"],
-                    "cloud_completion_tokens": metrics["cloud_completion_tokens"],
+                    "local_prompt_tokens": local_pt,
+                    "local_completion_tokens": local_ct,
+                    "cloud_prompt_tokens": cloud_pt,
+                    "cloud_completion_tokens": cloud_ct,
                     "retry_count": metrics["retry_count"],
+                },
+                "token_usage_detail": {
+                    "local": _channel_usage_detail("local"),
+                    "cloud": _channel_usage_detail("cloud"),
                 },
                 "unresolved_risks": unresolved_risks or [],
             }
@@ -501,6 +540,21 @@ class RunStateMachine:
                 slot_write_errors: dict[str, str] = {}
                 for slot, gres in gen_results:
                     metrics["gpu_occupancy_sec"] += gres.gpu_occupancy_sec
+                    metrics["local_usage_calls"] += 1
+                    if gres.prompt_tokens is None or gres.completion_tokens is None:
+                        metrics["local_usage_missing"] += 1
+                        self.sync.append_audit_event(
+                            run_id,
+                            {
+                                "event": "token_usage_missing",
+                                "channel": "local",
+                                "run_id": run_id,
+                                "iteration_no": iteration_no,
+                                "worker_slot": slot,
+                                "prompt_tokens": gres.prompt_tokens,
+                                "completion_tokens": gres.completion_tokens,
+                            },
+                        )
                     metrics["local_prompt_tokens"] = _add_optional_tokens(
                         metrics["local_prompt_tokens"], gres.prompt_tokens
                     )
@@ -550,8 +604,8 @@ class RunStateMachine:
                         g1_res = Gate1Result(
                             passed=False,
                             exit_code=PROTECTED_PATH_EXIT_CODE,
-                            duration_sec=0.0,
-                            peak_rss_mib=0.0,
+                            duration_sec=None,
+                            peak_rss_mib=None,
                             failed_step="write_scope_check",
                             error_hash=compute_error_hash(
                                 "write_scope_check", PROTECTED_PATH_EXIT_CODE, msg, ""
@@ -938,6 +992,27 @@ class RunStateMachine:
             if run_workdir_base.exists():
                 shutil.rmtree(run_workdir_base, ignore_errors=True)
 
+    def _clear_missing_run_token_columns(
+        self,
+        run_id: str,
+        *,
+        clear_local: bool,
+        clear_cloud: bool,
+    ) -> None:
+        """Explicitly NULL token columns in SQLite when a channel has any missing usage (SR-15)."""
+        null_cols: list[str] = []
+        if clear_local:
+            null_cols.extend(["local_prompt_tokens = NULL", "local_completion_tokens = NULL"])
+        if clear_cloud:
+            null_cols.extend(["cloud_prompt_tokens = NULL", "cloud_completion_tokens = NULL"])
+        if not null_cols:
+            return
+        with self.db.transaction() as conn:
+            conn.execute(
+                f"UPDATE runs SET {', '.join(null_cols)} WHERE run_id = ?",
+                (run_id,),
+            )
+
     def _list_external_ops_for_run(self, run_id: str) -> list[dict[str, Any]]:
         rows = self.db._conn.execute(
             "SELECT * FROM external_ops WHERE run_id = ? ORDER BY created_at, idem_key",
@@ -1174,17 +1249,34 @@ class RunStateMachine:
                 )
                 if not outcome.is_authorized:
                     continue
-                if (
-                    not outcome.is_model_mismatch
-                    and outcome.parsed_review
-                    and outcome.parsed_review.token_usage_available
-                ):
-                    metrics["cloud_prompt_tokens"] = _add_optional_tokens(
-                        metrics["cloud_prompt_tokens"], outcome.parsed_review.prompt_tokens
-                    )
-                    metrics["cloud_completion_tokens"] = _add_optional_tokens(
-                        metrics["cloud_completion_tokens"], outcome.parsed_review.completion_tokens
-                    )
+                if not outcome.is_model_mismatch and outcome.parsed_review is not None:
+                    metrics["cloud_usage_calls"] += 1
+                    pr = outcome.parsed_review
+                    if (
+                        not pr.token_usage_available
+                        or pr.prompt_tokens is None
+                        or pr.completion_tokens is None
+                    ):
+                        metrics["cloud_usage_missing"] += 1
+                        self.sync.append_audit_event(
+                            run_id,
+                            {
+                                "event": "token_usage_missing",
+                                "channel": "cloud",
+                                "run_id": run_id,
+                                "candidate_id": candidate.candidate_id,
+                                "remote_comment_id": c.comment_id,
+                                "prompt_tokens": pr.prompt_tokens,
+                                "completion_tokens": pr.completion_tokens,
+                            },
+                        )
+                    if pr.token_usage_available:
+                        metrics["cloud_prompt_tokens"] = _add_optional_tokens(
+                            metrics["cloud_prompt_tokens"], pr.prompt_tokens
+                        )
+                        metrics["cloud_completion_tokens"] = _add_optional_tokens(
+                            metrics["cloud_completion_tokens"], pr.completion_tokens
+                        )
 
                 if outcome.format_error is not None:
                     format_repairs += 1
