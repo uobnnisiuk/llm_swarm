@@ -287,10 +287,10 @@ def cli_main(argv: list[str] | None = None) -> int:
 
         if args.command == "backup":
             db.initialize()
-            sync.ensure_ledger_repo()
             if args.status_only:
                 print(json.dumps(backup_mgr.get_backup_status().to_dict(), indent=2))
                 return 0
+            sync.verify_integrity_fail_closed()
             protected_file = Path(cp["protected_paths_file"])
             freeze_manifest = build_freeze_manifest(
                 args.freeze_config,

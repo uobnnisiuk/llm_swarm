@@ -11,6 +11,7 @@ import os
 import secrets
 import shlex
 import shutil
+import sqlite3
 import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -21,6 +22,7 @@ from typing import Any, Callable
 
 from orchestrator.config import assert_not_production_repo, compute_freeze_manifest_sha256
 from orchestrator.db import SwarmDB, utc_now_iso
+from orchestrator.sync_backup import check_mirror_refs_fast_forward
 
 BACKUP_BUNDLE_SCHEMA_VERSION = "backup-bundle-v1"
 BACKUP_RECEIPT_SCHEMA_VERSION = "backup-receipt-v1"
@@ -227,6 +229,19 @@ class GenerationBackupManager:
             return None
         return res.stdout.strip() or None
 
+    def _ledger_ancestor_shas(self) -> list[str]:
+        if not (self.ledger_repo_dir / ".git").exists():
+            return []
+        res = subprocess.run(
+            ["git", "-C", str(self.ledger_repo_dir), "rev-list", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            return []
+        return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+
     def _load_state(self) -> dict[str, Any]:
         if not self.state_file.is_file():
             return {
@@ -296,6 +311,7 @@ class GenerationBackupManager:
                 git_head_path,
                 {
                     "git_head_sha": git_head_sha,
+                    "ledger_ancestor_shas": self._ledger_ancestor_shas(),
                     "recorded_at": created_at,
                 },
             )
@@ -422,12 +438,44 @@ class GenerationBackupManager:
         except Exception as exc:
             return False, f"bundle semantic verification error: {exc}", None
 
+        swarm_db_path = (Path(bundle_dir) / "swarm.db").resolve()
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(f"{swarm_db_path.as_uri()}?mode=ro", uri=True)
+            rows = conn.execute(
+                "SELECT ledger_git_sha FROM runs WHERE ledger_git_sha IS NOT NULL"
+            ).fetchall()
+            referenced_shas = {str(row[0]) for row in rows if row[0] is not None}
+        except Exception as exc:
+            return False, f"bundle swarm.db verification error: {exc}", None
+        finally:
+            if conn is not None:
+                conn.close()
+
+        if referenced_shas:
+            ancestor_shas = git_head_doc.get("ledger_ancestor_shas")
+            if not isinstance(ancestor_shas, list):
+                return False, "git_head.json missing valid 'ledger_ancestor_shas' list", None
+            ancestor_set = {str(sha) for sha in ancestor_shas}
+            missing_shas = sorted(referenced_shas - ancestor_set)
+            if missing_shas:
+                return (
+                    False,
+                    f"swarm.db references ledger_git_sha not in git_head.json ledger_ancestor_shas: {', '.join(missing_shas)}",
+                    None,
+                )
+
         return True, "verified", manifest
 
     def _push_git_mirror(self) -> tuple[bool, str]:
         if not self.mirror_git_remote:
             return True, "no mirror_git_remote configured"
         assert_not_production_repo(self.mirror_git_remote)
+        ok_ff, ff_reason = check_mirror_refs_fast_forward(
+            self.ledger_repo_dir, self.mirror_git_remote
+        )
+        if not ok_ff:
+            return False, ff_reason
         res = subprocess.run(
             ["git", "-C", str(self.ledger_repo_dir), "push", "--mirror", self.mirror_git_remote],
             capture_output=True,

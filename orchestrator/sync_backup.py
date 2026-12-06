@@ -20,6 +20,165 @@ class LedgerIntegrityError(RuntimeError):
     """Fail-Closed error raised when SQLite ledger_git_sha does not exist in Git ledger_repo."""
 
 
+_MIRROR_CHECK_REF_PREFIX = "refs/swarm-mirror-check/"
+
+
+def check_mirror_refs_fast_forward(ledger_repo_dir: Path, remote: str) -> tuple[bool, str]:
+    """Verify every existing ref on the mirror remote exists locally and is an ancestor of the local ref.
+
+    Returns (True, reason) for an empty mirror or when all mirror refs are fast-forwardable.
+    Returns (False, reason) when the remote is empty/unreachable, the local ledger repo is missing,
+    any mirror ref would be deleted locally, or any mirror ref is not an ancestor of its local ref.
+    """
+    ledger_dir = Path(ledger_repo_dir)
+    remote_str = (remote or "").strip()
+    if not remote_str:
+        return False, "mirror_git_remote is empty"
+    assert_not_production_repo(remote_str)
+    if not (ledger_dir / ".git").exists():
+        return False, f"Git ledger_repo does not exist at {ledger_dir}"
+
+    ls_res = subprocess.run(
+        ["git", "-C", str(ledger_dir), "ls-remote", remote_str],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if ls_res.returncode != 0:
+        detail = ls_res.stderr.strip() or ls_res.stdout.strip() or f"git ls-remote exit {ls_res.returncode}"
+        return False, f"failed to inspect mirror remote {remote_str!r}: {detail}"
+
+    remote_refs: list[tuple[str, str]] = []
+    for raw_line in ls_res.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        sha, refname = parts[0].strip(), parts[1].strip()
+        if not refname.startswith("refs/"):
+            continue
+        if refname.endswith("^{}"):
+            continue
+        if refname.startswith(_MIRROR_CHECK_REF_PREFIX):
+            continue
+        remote_refs.append((refname, sha))
+
+    if not remote_refs:
+        return True, "empty mirror"
+
+    local_res = subprocess.run(
+        ["git", "-C", str(ledger_dir), "for-each-ref", "--format=%(refname) %(objectname)"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if local_res.returncode != 0:
+        detail = local_res.stderr.strip() or local_res.stdout.strip() or f"git for-each-ref exit {local_res.returncode}"
+        return False, f"failed to list local refs in {ledger_dir}: {detail}"
+
+    local_refs: dict[str, str] = {}
+    for raw_line in local_res.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        refname, sha = parts[0].strip(), parts[1].strip()
+        if refname.startswith(_MIRROR_CHECK_REF_PREFIX):
+            continue
+        local_refs[refname] = sha
+
+    missing_local = sorted(refname for refname, _ in remote_refs if refname not in local_refs)
+    if missing_local:
+        return (
+            False,
+            f"mirror ref(s) missing locally (would be deleted by --mirror): {', '.join(missing_local)}",
+        )
+
+    needs_fetch = False
+    for _, remote_sha in remote_refs:
+        chk = subprocess.run(
+            ["git", "-C", str(ledger_dir), "cat-file", "-e", remote_sha],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if chk.returncode != 0:
+            needs_fetch = True
+            break
+
+    fetched_temp = False
+    try:
+        if needs_fetch:
+            fetched_temp = True
+            fetch_res = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(ledger_dir),
+                    "fetch",
+                    "--no-tags",
+                    remote_str,
+                    f"+refs/*:{_MIRROR_CHECK_REF_PREFIX}*",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if fetch_res.returncode != 0:
+                detail = (
+                    fetch_res.stderr.strip()
+                    or fetch_res.stdout.strip()
+                    or f"git fetch exit {fetch_res.returncode}"
+                )
+                return False, f"failed to fetch mirror objects from {remote_str!r}: {detail}"
+
+        for refname, remote_sha in remote_refs:
+            local_sha = local_refs[refname]
+            if remote_sha == local_sha:
+                continue
+            mb_res = subprocess.run(
+                ["git", "-C", str(ledger_dir), "merge-base", "--is-ancestor", remote_sha, local_sha],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if mb_res.returncode != 0:
+                return (
+                    False,
+                    f"mirror ref {refname!r} ({remote_sha}) is not an ancestor of local ref {refname!r} ({local_sha})",
+                )
+        return True, "mirror refs are fast-forward"
+    finally:
+        if fetched_temp:
+            tmp_refs_res = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(ledger_dir),
+                    "for-each-ref",
+                    "--format=%(refname)",
+                    _MIRROR_CHECK_REF_PREFIX.rstrip("/"),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if tmp_refs_res.returncode == 0:
+                for tmp_ref in tmp_refs_res.stdout.splitlines():
+                    tmp_ref = tmp_ref.strip()
+                    if tmp_ref:
+                        subprocess.run(
+                            ["git", "-C", str(ledger_dir), "update-ref", "-d", tmp_ref],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+
+
 class LedgerSyncBackup:
     """Manages Git-first commit -> SQLite commit -> mirror/snapshot backup."""
 
@@ -66,6 +225,14 @@ class LedgerSyncBackup:
             return False
         res = self._git("cat-file", "-t", sha, check=False)
         return res.returncode == 0 and res.stdout.strip() == "commit"
+
+    def is_ancestor_of_head(self, sha: str) -> bool:
+        if not sha:
+            return False
+        if not (self.ledger_repo_dir / ".git").exists():
+            return False
+        res = self._git("merge-base", "--is-ancestor", sha, "HEAD", check=False)
+        return res.returncode == 0
 
     def append_audit_event(self, run_id: str, event: dict[str, Any]) -> Path:
         self.ensure_ledger_repo()
@@ -129,6 +296,14 @@ class LedgerSyncBackup:
         """Phase 3: Push Git mirror (if configured), then create SQLite snapshot <ts>_<H>.db."""
         if self.mirror_git_remote:
             assert_not_production_repo(self.mirror_git_remote)
+            self.verify_integrity_fail_closed()
+            ok_ff, ff_reason = check_mirror_refs_fast_forward(
+                self.ledger_repo_dir, self.mirror_git_remote
+            )
+            if not ok_ff:
+                raise LedgerIntegrityError(
+                    f"FAIL-CLOSED: Refusing mirror push to {self.mirror_git_remote!r}: {ff_reason}"
+                )
             self._git("push", "--mirror", self.mirror_git_remote)
         if self.sqlite_backup_dir:
             ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -138,12 +313,16 @@ class LedgerSyncBackup:
         return None
 
     def verify_integrity_fail_closed(self) -> list[str]:
-        """Verify every run's ledger_git_sha exists in Git ledger_repo.
+        """Verify every run's ledger_git_sha exists in Git ledger_repo and is an ancestor of HEAD.
 
-        Per DEPLOYMENT.md 3.2 & AT-14: if SQLite references a ledger_git_sha not
-        present in Git, raise LedgerIntegrityError immediately (Fail-Closed).
+        Per DEPLOYMENT.md 3.2 & AT-14: if ledger_repo does not exist or SQLite references a
+        ledger_git_sha not present in Git or not an ancestor of ledger HEAD, raise
+        LedgerIntegrityError immediately (Fail-Closed).
         """
-        self.ensure_ledger_repo()
+        if not (self.ledger_repo_dir / ".git").exists():
+            raise LedgerIntegrityError(
+                f"FAIL-CLOSED: Git ledger_repo does not exist at {self.ledger_repo_dir}"
+            )
         checked: list[str] = []
         for run in self.db.list_runs():
             if run.ledger_git_sha:
@@ -151,6 +330,11 @@ class LedgerSyncBackup:
                     raise LedgerIntegrityError(
                         f"FAIL-CLOSED: Run {run.run_id!r} references ledger_git_sha "
                         f"{run.ledger_git_sha!r} which does not exist in {self.ledger_repo_dir}"
+                    )
+                if not self.is_ancestor_of_head(run.ledger_git_sha):
+                    raise LedgerIntegrityError(
+                        f"FAIL-CLOSED: Run {run.run_id!r} references ledger_git_sha "
+                        f"{run.ledger_git_sha!r} which is not an ancestor of ledger HEAD in {self.ledger_repo_dir}"
                     )
                 checked.append(run.ledger_git_sha)
         return checked
