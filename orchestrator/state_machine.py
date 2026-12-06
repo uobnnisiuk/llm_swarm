@@ -1066,6 +1066,31 @@ class RunStateMachine:
             reason=f"iter-{iteration_no}",
         )
 
+    def _restore_gate2_followup_counters(
+        self,
+        run_id: str,
+        candidate: CandidateRecord,
+    ) -> tuple[int, int]:
+        """Restore committed Gate 2 follow-up counters (format_repairs, stale_retries) for candidate."""
+        req_prefix = f"{candidate.candidate_id}:{candidate.patch_sha256[:12]}:"
+        format_repairs = 0
+        stale_retries = 0
+        for op in self._list_external_ops_for_run(run_id):
+            if op.get("status") != ExternalOpStatus.COMMITTED.value:
+                continue
+            target_ref = str(op.get("target_ref") or "")
+            if not target_ref.startswith(req_prefix):
+                continue
+            op_type = op.get("logical_op_type")
+            if op_type == "POST_FORMAT_REPAIR":
+                format_repairs += 1
+            elif op_type == "POST_REVIEW_REQUEST":
+                parts = target_ref.split(":", 2)
+                reason = parts[2] if len(parts) == 3 else ""
+                if reason.startswith("stale-hash-rereview-"):
+                    stale_retries += 1
+        return format_repairs, stale_retries
+
     def _await_gate2_decision(
         self,
         *,
@@ -1079,8 +1104,9 @@ class RunStateMachine:
     ) -> dict[str, Any]:
         assert self.cloud_client is not None
         wait_start = time.monotonic()
-        format_repairs = 0
-        stale_retries = 0
+        format_repairs, stale_retries = self._restore_gate2_followup_counters(
+            run_id, candidate
+        )
         max_format_repairs = self.freeze_cfg.cloud_review.max_format_repair_requests
         review_timeout = self.freeze_cfg.budgets.cloud_review_timeout_sec
         poll_interval = self.freeze_cfg.cloud_review.poll_interval_sec

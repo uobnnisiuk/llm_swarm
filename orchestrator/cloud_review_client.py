@@ -1247,28 +1247,45 @@ class CloudReviewClient:
                 feedback_summary=f"Malformed reviewer YAML: {exc}",
             )
 
-        review_id = f"rev-{uuid.uuid4().hex[:12]}"
-        reviews_dir = self.ledger_repo_dir / "reviews"
-        reviews_dir.mkdir(parents=True, exist_ok=True)
-        raw_rel = f"reviews/{review_id}.md"
-        (self.ledger_repo_dir / raw_rel).write_text(comment.body, encoding="utf-8")
+        existing_records = (
+            [
+                rev
+                for rev in self.db.list_cloud_reviews(candidate.candidate_id)
+                if rev.remote_comment_id == comment.comment_id
+            ]
+            if comment.comment_id
+            else []
+        )
+        existing_record = existing_records[-1] if existing_records else None
+
+        if existing_record is None:
+            review_id = f"rev-{uuid.uuid4().hex[:12]}"
+            reviews_dir = self.ledger_repo_dir / "reviews"
+            reviews_dir.mkdir(parents=True, exist_ok=True)
+            raw_rel = f"reviews/{review_id}.md"
+            (self.ledger_repo_dir / raw_rel).write_text(comment.body, encoding="utf-8")
+        else:
+            raw_rel = existing_record.raw_review_path
 
         if parsed.reviewer_model_id != expected_model_id:
-            record = CloudReviewRecord(
-                review_id=review_id,
-                run_id=run_id,
-                candidate_id=candidate.candidate_id,
-                reviewed_patch_sha256=parsed.target_patch_sha256,
-                reviewer_model_id=expected_model_id,
-                decision=parsed.decision,
-                confidence=parsed.confidence,
-                remote_comment_id=comment.comment_id,
-                raw_review_path=raw_rel,
-                wait_time_sec=round(wait_time_sec, 4),
-                is_hash_valid=0,
-                created_at=utc_now_iso(),
-            )
-            self.db.insert_cloud_review(record)
+            if existing_record is not None:
+                record = existing_record
+            else:
+                record = CloudReviewRecord(
+                    review_id=review_id,
+                    run_id=run_id,
+                    candidate_id=candidate.candidate_id,
+                    reviewed_patch_sha256=parsed.target_patch_sha256,
+                    reviewer_model_id=expected_model_id,
+                    decision=parsed.decision,
+                    confidence=parsed.confidence,
+                    remote_comment_id=comment.comment_id,
+                    raw_review_path=raw_rel,
+                    wait_time_sec=round(wait_time_sec, 4),
+                    is_hash_valid=0,
+                    created_at=utc_now_iso(),
+                )
+                self.db.insert_cloud_review(record)
             mismatch_detail = (
                 f"Reviewer model mismatch for login {comment.author!r}: "
                 f"reported {parsed.reviewer_model_id!r} != expected {expected_model_id!r}"
@@ -1295,21 +1312,24 @@ class CloudReviewClient:
         )
         is_hash_valid = is_candidate_valid and is_patch_hash_valid and is_request_id_valid
 
-        record = CloudReviewRecord(
-            review_id=review_id,
-            run_id=run_id,
-            candidate_id=candidate.candidate_id,
-            reviewed_patch_sha256=parsed.target_patch_sha256,
-            reviewer_model_id=expected_model_id,
-            decision=parsed.decision,
-            confidence=parsed.confidence,
-            remote_comment_id=comment.comment_id,
-            raw_review_path=raw_rel,
-            wait_time_sec=round(wait_time_sec, 4),
-            is_hash_valid=1 if is_hash_valid else 0,
-            created_at=utc_now_iso(),
-        )
-        self.db.insert_cloud_review(record)
+        if existing_record is not None:
+            record = existing_record
+        else:
+            record = CloudReviewRecord(
+                review_id=review_id,
+                run_id=run_id,
+                candidate_id=candidate.candidate_id,
+                reviewed_patch_sha256=parsed.target_patch_sha256,
+                reviewer_model_id=expected_model_id,
+                decision=parsed.decision,
+                confidence=parsed.confidence,
+                remote_comment_id=comment.comment_id,
+                raw_review_path=raw_rel,
+                wait_time_sec=round(wait_time_sec, 4),
+                is_hash_valid=1 if is_hash_valid else 0,
+                created_at=utc_now_iso(),
+            )
+            self.db.insert_cloud_review(record)
 
         if not is_hash_valid:
             # Unconditionally invalidate stale/mismatched approval/review and demand re-review
