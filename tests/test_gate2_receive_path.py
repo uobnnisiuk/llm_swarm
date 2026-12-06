@@ -2594,6 +2594,289 @@ class TestGate2ReceivePath(unittest.TestCase):
         ]
         self.assertEqual(len(repair2_bodies), 0)
 
+    def test_adv4_crash_between_malformed_record_and_repair_op_creation_resumes_to_verified(
+        self,
+    ) -> None:
+        """SWARM-ADV-4 residual (W1): crash after recording malformed YAML but before creating POST_FORMAT_REPAIR op resumes, posts repair #1 once, and reaches CLAIMED_VERIFIED."""
+        run_id = "run-adv4-crash-window-malformed"
+        self._enqueue_g2_run(run_id)
+        allowlist = {"claude-reviewer-bot": "claude-reviewer"}
+        transport = _ReceivePathGitHubCLITransport("example-org/isolated-review")
+        malformed_yaml = "```yaml\ntarget_candidate_id: [broken\n```\n"
+        state = {"malformed_sent": False, "approve_sent": False, "crashed": False}
+
+        def _handle_list_comments(gh: _FakeGHCLI, pr_id: str) -> None:
+            if not gh.has_review_request():
+                return
+            cands = self.db.list_candidates_for_run(run_id)
+            if not cands:
+                return
+            cand = cands[-1]
+            if not state["malformed_sent"]:
+                gh.add_comment(pr_id, "claude-reviewer-bot", malformed_yaml)
+                state["malformed_sent"] = True
+            elif gh.format_repair_count() >= 1 and not state["approve_sent"]:
+                gh.add_comment(
+                    pr_id,
+                    "claude-reviewer-bot",
+                    _make_review_yaml(
+                        candidate_id=cand.candidate_id,
+                        patch_sha=cand.patch_sha256,
+                        reviewer_model_id="claude-reviewer",
+                        review_request_id=compute_idem_key(
+                            run_id,
+                            "POST_FORMAT_REPAIR",
+                            f"{cand.candidate_id}:{cand.patch_sha256[:12]}:repair-1",
+                        ),
+                        decision="APPROVE",
+                    ),
+                )
+                state["approve_sent"] = True
+
+        fake_gh = _FakeGHCLI(
+            orch_login="orch-bot",
+            on_list_comments=_handle_list_comments,
+        )
+        real_sleep = time.sleep
+
+        def _fake_sleep(sec: float) -> None:
+            if fake_gh.in_gate2_polling:
+                return
+            real_sleep(sec)
+
+        cloud_client1 = CloudReviewClient(
+            self.db,
+            transport,
+            self.sync.ledger_repo_dir,
+            reviewer_allowlist=allowlist,
+        )
+        orig_post_format_repair = cloud_client1.post_format_repair_request
+
+        def _crash_before_repair_op(*args: Any, **kwargs: Any) -> str:
+            if not state["crashed"]:
+                state["crashed"] = True
+                raise SystemExit(137)
+            return orig_post_format_repair(*args, **kwargs)
+
+        sm1 = self._make_hookless_state_machine(
+            run_id=run_id, cloud_client=cloud_client1
+        )
+        with (
+            patch.object(transport, "_gh", side_effect=fake_gh),
+            patch.object(
+                cloud_client1,
+                "post_format_repair_request",
+                side_effect=_crash_before_repair_op,
+            ),
+            patch("orchestrator.state_machine.time.sleep", side_effect=_fake_sleep),
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                sm1.execute_run(run_id)
+        self.assertEqual(ctx.exception.code, 137)
+
+        self.assertTrue(state["crashed"])
+        self.assertEqual(fake_gh.format_repair_count(), 0)
+        cand = self.db.list_candidates_for_run(run_id)[-1]
+        reviews_after_crash = self.db.list_cloud_reviews(cand.candidate_id)
+        self.assertEqual(len(reviews_after_crash), 1)
+        self.assertEqual(reviews_after_crash[0].is_hash_valid, 0)
+        self.assertEqual(reviews_after_crash[0].decision, Gate2Decision.ERROR.value)
+        repair_ops_after_crash = self.db._conn.execute(
+            "SELECT * FROM external_ops WHERE run_id = ? AND logical_op_type = 'POST_FORMAT_REPAIR'",
+            (run_id,),
+        ).fetchall()
+        self.assertEqual(len(repair_ops_after_crash), 0)
+
+        cloud_client2 = CloudReviewClient(
+            self.db,
+            transport,
+            self.sync.ledger_repo_dir,
+            reviewer_allowlist=allowlist,
+        )
+        sm2 = self._make_hookless_state_machine(
+            run_id=run_id, cloud_client=cloud_client2
+        )
+        with (
+            patch.object(transport, "_gh", side_effect=fake_gh),
+            patch("orchestrator.state_machine.time.sleep", side_effect=_fake_sleep),
+        ):
+            reconcile_on_startup(self.db, self.sync, cloud_client=cloud_client2)
+            res = sm2.execute_run(run_id)
+
+        self.assertEqual(res.agent_verdict, AgentVerdict.CLAIMED_VERIFIED.value)
+        self.assertEqual(fake_gh.format_repair_count(), 1)
+        repair_ops_after_resume = self.db._conn.execute(
+            "SELECT * FROM external_ops WHERE run_id = ? AND logical_op_type = 'POST_FORMAT_REPAIR'",
+            (run_id,),
+        ).fetchall()
+        self.assertEqual(len(repair_ops_after_resume), 1)
+        self.assertEqual(
+            repair_ops_after_resume[0]["status"], ExternalOpStatus.COMMITTED.value
+        )
+        self.assertTrue(repair_ops_after_resume[0]["remote_id"])
+        reviews_after_resume = self.db.list_cloud_reviews(cand.candidate_id)
+        self.assertEqual(len(reviews_after_resume), 2)
+        self.assertEqual(
+            len([r for r in reviews_after_resume if r.is_hash_valid == 0]), 1
+        )
+        self.assertEqual(
+            len([r for r in reviews_after_resume if r.is_hash_valid == 1]), 1
+        )
+
+    def test_adv4_crash_between_stale_hash_record_and_rereview_op_creation_resumes_to_verified(
+        self,
+    ) -> None:
+        """SWARM-ADV-4 residual (W2): crash after recording STALE_HASH review but before creating stale-hash-rereview op resumes, posts re-review #1 once, and reaches CLAIMED_VERIFIED."""
+        run_id = "run-adv4-crash-window-stale"
+        self._enqueue_g2_run(run_id)
+        allowlist = {"claude-reviewer-bot": "claude-reviewer"}
+        transport = _ReceivePathGitHubCLITransport("example-org/isolated-review")
+        state = {"stale_sent": False, "approve_sent": False, "crashed": False}
+
+        def _handle_list_comments(gh: _FakeGHCLI, pr_id: str) -> None:
+            if not gh.has_review_request():
+                return
+            cands = self.db.list_candidates_for_run(run_id)
+            if not cands:
+                return
+            cand = cands[-1]
+            if not state["stale_sent"]:
+                gh.add_comment(
+                    pr_id,
+                    "claude-reviewer-bot",
+                    _make_review_yaml(
+                        candidate_id=cand.candidate_id,
+                        patch_sha="0" * 64,
+                        reviewer_model_id="claude-reviewer",
+                        review_request_id=compute_idem_key(
+                            run_id,
+                            "POST_REVIEW_REQUEST",
+                            f"{cand.candidate_id}:{cand.patch_sha256[:12]}:iter-1",
+                        ),
+                        decision="APPROVE",
+                    ),
+                )
+                state["stale_sent"] = True
+            elif gh.review_request_count() >= 2 and not state["approve_sent"]:
+                gh.add_comment(
+                    pr_id,
+                    "claude-reviewer-bot",
+                    _make_review_yaml(
+                        candidate_id=cand.candidate_id,
+                        patch_sha=cand.patch_sha256,
+                        reviewer_model_id="claude-reviewer",
+                        review_request_id=compute_idem_key(
+                            run_id,
+                            "POST_REVIEW_REQUEST",
+                            f"{cand.candidate_id}:{cand.patch_sha256[:12]}:stale-hash-rereview-1",
+                        ),
+                        decision="APPROVE",
+                    ),
+                )
+                state["approve_sent"] = True
+
+        fake_gh = _FakeGHCLI(
+            orch_login="orch-bot",
+            on_list_comments=_handle_list_comments,
+        )
+        real_sleep = time.sleep
+
+        def _fake_sleep(sec: float) -> None:
+            if fake_gh.in_gate2_polling:
+                return
+            real_sleep(sec)
+
+        cloud_client1 = CloudReviewClient(
+            self.db,
+            transport,
+            self.sync.ledger_repo_dir,
+            reviewer_allowlist=allowlist,
+        )
+        orig_post_review_request = cloud_client1.post_review_request
+
+        def _crash_before_stale_rereview_op(*args: Any, **kwargs: Any) -> str:
+            reason = str(kwargs.get("reason", ""))
+            if reason.startswith("stale-hash-rereview-") and not state["crashed"]:
+                state["crashed"] = True
+                raise SystemExit(137)
+            return orig_post_review_request(*args, **kwargs)
+
+        sm1 = self._make_hookless_state_machine(
+            run_id=run_id, cloud_client=cloud_client1
+        )
+        with (
+            patch.object(transport, "_gh", side_effect=fake_gh),
+            patch.object(
+                cloud_client1,
+                "post_review_request",
+                side_effect=_crash_before_stale_rereview_op,
+            ),
+            patch("orchestrator.state_machine.time.sleep", side_effect=_fake_sleep),
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                sm1.execute_run(run_id)
+        self.assertEqual(ctx.exception.code, 137)
+
+        self.assertTrue(state["crashed"])
+        self.assertEqual(fake_gh.review_request_count(), 1)
+        cand = self.db.list_candidates_for_run(run_id)[-1]
+        reviews_after_crash = self.db.list_cloud_reviews(cand.candidate_id)
+        self.assertEqual(len(reviews_after_crash), 1)
+        self.assertEqual(reviews_after_crash[0].is_hash_valid, 0)
+        rereview_ops_after_crash = [
+            op
+            for op in self.db._conn.execute(
+                "SELECT * FROM external_ops WHERE run_id = ? AND logical_op_type = 'POST_REVIEW_REQUEST'",
+                (run_id,),
+            ).fetchall()
+            if ":stale-hash-rereview-" in str(op["target_ref"])
+        ]
+        self.assertEqual(len(rereview_ops_after_crash), 0)
+
+        cloud_client2 = CloudReviewClient(
+            self.db,
+            transport,
+            self.sync.ledger_repo_dir,
+            reviewer_allowlist=allowlist,
+        )
+        sm2 = self._make_hookless_state_machine(
+            run_id=run_id, cloud_client=cloud_client2
+        )
+        with (
+            patch.object(transport, "_gh", side_effect=fake_gh),
+            patch("orchestrator.state_machine.time.sleep", side_effect=_fake_sleep),
+        ):
+            reconcile_on_startup(self.db, self.sync, cloud_client=cloud_client2)
+            res = sm2.execute_run(run_id)
+
+        self.assertEqual(res.agent_verdict, AgentVerdict.CLAIMED_VERIFIED.value)
+        self.assertEqual(fake_gh.review_request_count(), 2)
+        rereview1_bodies = [
+            b for b in fake_gh.posted_bodies if "stale-hash-rereview-1" in b
+        ]
+        self.assertEqual(len(rereview1_bodies), 1)
+        rereview_ops_after_resume = [
+            op
+            for op in self.db._conn.execute(
+                "SELECT * FROM external_ops WHERE run_id = ? AND logical_op_type = 'POST_REVIEW_REQUEST'",
+                (run_id,),
+            ).fetchall()
+            if ":stale-hash-rereview-" in str(op["target_ref"])
+        ]
+        self.assertEqual(len(rereview_ops_after_resume), 1)
+        self.assertEqual(
+            rereview_ops_after_resume[0]["status"], ExternalOpStatus.COMMITTED.value
+        )
+        self.assertTrue(rereview_ops_after_resume[0]["remote_id"])
+        reviews_after_resume = self.db.list_cloud_reviews(cand.candidate_id)
+        self.assertEqual(len(reviews_after_resume), 2)
+        self.assertEqual(
+            len([r for r in reviews_after_resume if r.is_hash_valid == 0]), 1
+        )
+        self.assertEqual(
+            len([r for r in reviews_after_resume if r.is_hash_valid == 1]), 1
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

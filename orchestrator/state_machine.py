@@ -177,9 +177,11 @@ class RunStateMachine:
                     break
 
         # ADV-4: If a follow-up request op (format repair or stale-hash re-review) is still PENDING
-        # for the resumed PENDING_GATE2 candidate, leave its latest invalid review comment unseen so
-        # the wait loop re-evaluates it and re-issues the follow-up op idempotently. Note that
-        # format repair / stale-hash re-review counters are recounted on re-evaluation after resume.
+        # for the resumed PENDING_GATE2 candidate, or if a recorded invalid review has no
+        # corresponding follow-up op yet (crash window between recording and op creation), leave
+        # the latest invalid review comment unseen so the wait loop re-evaluates it and issues the
+        # follow-up op idempotently. Note that format repair / stale-hash re-review counters are
+        # restored from COMMITTED ops on resume.
         requeue_comment_id: str | None = None
         if resume_gate2_cand is not None:
             requeue_comment_id = self._pending_followup_requeue_comment_id(
@@ -948,27 +950,39 @@ class RunStateMachine:
         candidate: CandidateRecord,
         existing_ops: Sequence[dict[str, Any]],
     ) -> str | None:
-        """Return latest is_hash_valid=0 comment_id to re-evaluate when a follow-up op is PENDING (ADV-4)."""
+        """Return latest is_hash_valid=0 comment_id to re-evaluate on resume (ADV-4).
+
+        Requeues when a follow-up op (format repair or stale-hash re-review) is still PENDING,
+        or when fewer PENDING/COMMITTED follow-up ops exist than recorded invalid reviews
+        (covering the crash window between recording an invalid review and creating its follow-up op).
+        """
         req_prefix = f"{candidate.candidate_id}:{candidate.patch_sha256[:12]}:"
         has_pending_followup = False
+        followup_ops_count = 0
         for op in existing_ops:
-            if op.get("status") != ExternalOpStatus.PENDING.value:
+            status = op.get("status")
+            if status not in (
+                ExternalOpStatus.PENDING.value,
+                ExternalOpStatus.COMMITTED.value,
+            ):
                 continue
             target_ref = str(op.get("target_ref") or "")
             if not target_ref.startswith(req_prefix):
                 continue
             op_type = op.get("logical_op_type")
+            is_followup = False
             if op_type == "POST_FORMAT_REPAIR":
-                has_pending_followup = True
-                break
-            if op_type == "POST_REVIEW_REQUEST":
+                is_followup = True
+            elif op_type == "POST_REVIEW_REQUEST":
                 parts = target_ref.split(":", 2)
                 reason = parts[2] if len(parts) == 3 else ""
                 if reason.startswith("stale-hash-rereview-"):
-                    has_pending_followup = True
-                    break
-        if not has_pending_followup:
-            return None
+                    is_followup = True
+            if not is_followup:
+                continue
+            followup_ops_count += 1
+            if status == ExternalOpStatus.PENDING.value:
+                has_pending_followup = True
         invalid_reviews = [
             rev
             for rev in self.db.list_cloud_reviews(candidate.candidate_id)
@@ -976,7 +990,11 @@ class RunStateMachine:
         ]
         if not invalid_reviews:
             return None
-        return invalid_reviews[-1].remote_comment_id
+        if has_pending_followup:
+            return invalid_reviews[-1].remote_comment_id
+        if followup_ops_count < len(invalid_reviews):
+            return invalid_reviews[-1].remote_comment_id
+        return None
 
     def _existing_gate2_outcome(
         self, candidate: CandidateRecord
