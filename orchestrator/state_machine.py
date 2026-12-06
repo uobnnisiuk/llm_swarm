@@ -156,16 +156,6 @@ class RunStateMachine:
         pr_id: str | None = None
         seen_comment_ids: set[str] = set()
 
-        for op in existing_ops:
-            if op["logical_op_type"] == "CREATE_PR" and op.get("remote_id"):
-                pr_id = str(op["remote_id"])
-            elif op["logical_op_type"] in ("POST_REVIEW_REQUEST", "POST_FORMAT_REPAIR") and op.get("remote_id"):
-                seen_comment_ids.add(str(op["remote_id"]))
-        for cand in existing_cands:
-            for rev in self.db.list_cloud_reviews(cand.candidate_id):
-                if rev.remote_comment_id:
-                    seen_comment_ids.add(rev.remote_comment_id)
-
         resume_gate2_cand: CandidateRecord | None = None
         if arm.uses_cloud and run.state == RunState.GATE2_REVIEWING.value:
             pending_g2 = [
@@ -184,6 +174,32 @@ class RunStateMachine:
                     if patch_file.is_file():
                         previous_patch_text = patch_file.read_text(encoding="utf-8")
                     break
+
+        # ADV-4: If a follow-up request op (format repair or stale-hash re-review) is still PENDING
+        # for the resumed PENDING_GATE2 candidate, leave its latest invalid review comment unseen so
+        # the wait loop re-evaluates it and re-issues the follow-up op idempotently. Note that
+        # format repair / stale-hash re-review counters are recounted on re-evaluation after resume.
+        requeue_comment_id: str | None = None
+        if resume_gate2_cand is not None:
+            requeue_comment_id = self._pending_followup_requeue_comment_id(
+                resume_gate2_cand, existing_ops
+            )
+
+        for op in existing_ops:
+            if op["logical_op_type"] == "CREATE_PR" and op.get("remote_id"):
+                pr_id = str(op["remote_id"])
+            elif op["logical_op_type"] in ("POST_REVIEW_REQUEST", "POST_FORMAT_REPAIR") and op.get("remote_id"):
+                seen_comment_ids.add(str(op["remote_id"]))
+        for cand in existing_cands:
+            for rev in self.db.list_cloud_reviews(cand.candidate_id):
+                if rev.remote_comment_id:
+                    if (
+                        resume_gate2_cand is not None
+                        and cand.candidate_id == resume_gate2_cand.candidate_id
+                        and rev.remote_comment_id == requeue_comment_id
+                    ):
+                        continue
+                    seen_comment_ids.add(rev.remote_comment_id)
 
         def _elapsed_wall() -> float:
             return round(prior_wall + (time.monotonic() - run_start_mono), 4)
@@ -885,6 +901,41 @@ class RunStateMachine:
             (run_id,),
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def _pending_followup_requeue_comment_id(
+        self,
+        candidate: CandidateRecord,
+        existing_ops: Sequence[dict[str, Any]],
+    ) -> str | None:
+        """Return latest is_hash_valid=0 comment_id to re-evaluate when a follow-up op is PENDING (ADV-4)."""
+        req_prefix = f"{candidate.candidate_id}:{candidate.patch_sha256[:12]}:"
+        has_pending_followup = False
+        for op in existing_ops:
+            if op.get("status") != ExternalOpStatus.PENDING.value:
+                continue
+            target_ref = str(op.get("target_ref") or "")
+            if not target_ref.startswith(req_prefix):
+                continue
+            op_type = op.get("logical_op_type")
+            if op_type == "POST_FORMAT_REPAIR":
+                has_pending_followup = True
+                break
+            if op_type == "POST_REVIEW_REQUEST":
+                parts = target_ref.split(":", 2)
+                reason = parts[2] if len(parts) == 3 else ""
+                if reason.startswith("stale-hash-rereview-"):
+                    has_pending_followup = True
+                    break
+        if not has_pending_followup:
+            return None
+        invalid_reviews = [
+            rev
+            for rev in self.db.list_cloud_reviews(candidate.candidate_id)
+            if rev.is_hash_valid == 0 and rev.remote_comment_id
+        ]
+        if not invalid_reviews:
+            return None
+        return invalid_reviews[-1].remote_comment_id
 
     def _existing_gate2_outcome(
         self, candidate: CandidateRecord

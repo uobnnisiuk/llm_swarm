@@ -59,3 +59,12 @@
 * **該当箇所**：`IMPLEMENTATION_PLAN.md` Step 0（`pytest` 実行可能）
 * **状況**：Agy隔離環境には `pytest` パッケージがオフライン未導入であり、`python3 -m unittest` のみ標準利用可能。
 * **修正内容**：`pyproject.toml` に `pytest` 設定および依存定義を整備しつつ、全テストケースを `unittest.TestCase` ベースで記述することで、`python3 -m unittest discover -s tests -v`（オフライン標準環境）と `pytest`（K8 Plus等）の双方でそのまま完全実行可能とした。
+
+### SR-10: `reviewer_model_id` 不一致返答の `cloud_reviews.is_hash_valid=0` 記録（SWARM-ADV-3）
+* **該当箇所**：`DESIGN.md` 第3節・第6.2節 `cloud_reviews.is_hash_valid` および SR-02／AT-11（ハッシュ不一致による承認の無効化）
+* **理由**：`reviewer_model_id` が allowlist の期待値と不一致の返答を黙って捨てると、外部レビュー者からの無応答（外部タイムアウト）と区別できず、監査証跡も残らないため（SWARM-ADV-3）。
+* **修正内容**：
+  1. ADV-3 修正以降、allowlist 登録済みレビュー者からの返答で `reviewer_model_id` が allowlist の期待値と不一致の場合も、生返答を `reviews/` に保存したうえで `cloud_reviews` に `is_hash_valid=0` で記録し、形式修正依頼へ回す。これは SR-02／AT-11 の従来定義（`is_hash_valid=0`＝ハッシュ不一致による承認の無効化）への意味の追加であり、従来定義を置き換えるものではない。
+  2. その際、`cloud_reviews.reviewer_model_id` 列には allowlist 側の期待値を記録し、レビュー者の自己申告値は生返答ファイル（`reviews/`）でのみ参照する。
+  3. モデル ID 不一致の返答に含まれるトークン（`token_usage`）はランのトークン集計に数えない。
+* **留意点**：DB から `is_hash_valid=0` を条件に「古い版の承認を無効化した件数」（AT-11 の観点）を数える場合、モデル ID 不一致の件数も混ざる。区別用の列は追加しない。
