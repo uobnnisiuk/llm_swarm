@@ -85,7 +85,8 @@ CREATE TABLE IF NOT EXISTS candidates (
         'SUPERSEDED'                        -- Replaced by a later iteration
     )),
     rejection_reason TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    gate1_non_reproduced_paths TEXT         -- JSON array string of non-reproduced paths (NULL if Gate 1 skipped)
 );
 
 -- 4. Cloud AI review records (strictly bound to target patch SHA-256)

@@ -155,6 +155,7 @@ class CandidateRecord:
     disposition: str
     rejection_reason: str | None
     created_at: str
+    gate1_non_reproduced_paths: str | None = None
 
 
 @dataclass

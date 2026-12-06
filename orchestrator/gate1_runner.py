@@ -50,6 +50,7 @@ class Gate1Result:
     memory_measurement_status: str = "unmeasured"
     termination_category: str = "normal"
     non_reproduced_paths: list[str] = field(default_factory=list)
+    patch_sha256: str | None = None
 
 
 def resolve_trusted_base_sha(workdir: Path, base_sha: str | None = None) -> str:
@@ -331,6 +332,7 @@ class Gate1Runner:
         run_deadline_monotonic: float | None = None,
         run_budget_sec: float | None = None,
         base_sha: str | None = None,
+        patch_text: str | None = None,
     ) -> Gate1Result:
         workdir = Path(workdir)
         # 1. Fail-Fast protected path check BEFORE any build/test command runs
@@ -480,9 +482,15 @@ class Gate1Runner:
             )
 
         try:
-            patch_text, _patch_sha256 = extract_candidate_patch(
-                workdir, base_sha=base_sha
-            )
+            if patch_text is None:
+                effective_patch_text, effective_patch_sha256 = extract_candidate_patch(
+                    workdir, base_sha=base_sha
+                )
+            else:
+                effective_patch_text = patch_text
+                effective_patch_sha256 = hashlib.sha256(
+                    effective_patch_text.encode("utf-8")
+                ).hexdigest()
             candidate_state = snapshot_workdir_state(workdir)
         except (ValueError, subprocess.CalledProcessError, OSError) as exc:
             msg = (
@@ -503,7 +511,7 @@ class Gate1Runner:
         with tempfile.TemporaryDirectory(prefix="swarm_gate1_clean_") as clean_tmp:
             clean_dir = Path(clean_tmp) / "repo"
             try:
-                build_clean_tree(workdir, base_sha, patch_text, clean_dir)
+                build_clean_tree(workdir, base_sha, effective_patch_text, clean_dir)
                 pre_state = snapshot_workdir_state(clean_dir)
             except (ValueError, subprocess.CalledProcessError, OSError) as exc:
                 msg = (
@@ -519,6 +527,7 @@ class Gate1Runner:
                     error_hash=compute_error_hash("clean_tree_build", 2, msg, ""),
                     error_summary=msg,
                     termination_category="non_zero_exit",
+                    patch_sha256=effective_patch_sha256,
                 )
 
             non_reproduced_paths = [
@@ -572,6 +581,7 @@ class Gate1Runner:
                     memory_measurement_status=measurement_status,
                     termination_category="timeout",
                     non_reproduced_paths=non_reproduced_paths,
+                    patch_sha256=effective_patch_sha256,
                 )
 
             try:
@@ -645,6 +655,7 @@ class Gate1Runner:
                             memory_measurement_status=measurement_status,
                             termination_category=res.termination_category,
                             non_reproduced_paths=non_reproduced_paths,
+                            patch_sha256=effective_patch_sha256,
                         )
 
                     rem_after = _remaining_budget_sec()
@@ -677,6 +688,7 @@ class Gate1Runner:
                     memory_measurement_status=measurement_status,
                     termination_category="non_zero_exit",
                     non_reproduced_paths=non_reproduced_paths,
+                    patch_sha256=effective_patch_sha256,
                 )
 
             rem_final = _remaining_budget_sec()
@@ -692,4 +704,5 @@ class Gate1Runner:
                 memory_measurement_status=measurement_status,
                 termination_category="normal",
                 non_reproduced_paths=non_reproduced_paths,
+                patch_sha256=effective_patch_sha256,
             )

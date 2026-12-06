@@ -895,14 +895,17 @@ class CloudReviewClient:
     def is_authorized_reviewer(self, author: str) -> bool:
         return author in self.reviewer_allowlist
 
-    def latest_review_request_id(self, run_id: str, candidate_id: str) -> str | None:
-        """Return the latest POST_REVIEW_REQUEST / POST_FORMAT_REPAIR idem_key for candidate_id."""
-        prefix = f"{candidate_id}:"
+    def latest_review_request_id(
+        self, run_id: str, candidate_id: str, patch_sha256: str
+    ) -> str | None:
+        """Return the latest COMMITTED POST_REVIEW_REQUEST / POST_FORMAT_REPAIR idem_key for candidate_id and patch_sha256."""
+        prefix = f"{candidate_id}:{patch_sha256[:12].lower()}:"
         rows = self.db._conn.execute(
             """
             SELECT idem_key, target_ref
             FROM external_ops
             WHERE run_id = ?
+              AND status = 'COMMITTED'
               AND logical_op_type IN ('POST_REVIEW_REQUEST', 'POST_FORMAT_REPAIR')
             ORDER BY created_at DESC, rowid DESC
             """,
@@ -1287,8 +1290,8 @@ class CloudReviewClient:
             parsed.target_patch_sha256 == candidate.patch_sha256.lower()
         )
         is_request_id_valid = (
-            expected_review_request_id is None
-            or parsed.review_request_id == expected_review_request_id.lower()
+            expected_review_request_id is not None
+            and parsed.review_request_id == expected_review_request_id.lower()
         )
         is_hash_valid = is_candidate_valid and is_patch_hash_valid and is_request_id_valid
 
@@ -1320,8 +1323,13 @@ class CloudReviewClient:
                     f"reviewed {parsed.target_patch_sha256[:12]} != current {candidate.patch_sha256[:12]}"
                 )
             if not is_request_id_valid:
+                expected_display = (
+                    expected_review_request_id
+                    if expected_review_request_id is not None
+                    else "(undetermined)"
+                )
                 mismatch_parts.append(
-                    f"review_request_id {parsed.review_request_id} != expected {expected_review_request_id}"
+                    f"review_request_id {parsed.review_request_id} != expected {expected_display}"
                 )
             mismatch_detail = "; ".join(mismatch_parts)
             self.db.update_candidate_disposition(

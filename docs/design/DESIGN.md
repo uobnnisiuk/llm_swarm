@@ -265,6 +265,9 @@ CREATE TABLE op_attempts (
 
 ## 5. Gate 1 検証仕様（未追跡ファイル検査＋実CI正本準拠）
 
+* **検証対象と保存パッチの一致（必須）**：Gate 1 が検証する状態は、保存される候補パッチと**同一のバイト列**を固定 base に適用して再構築した状態でなければならない。制御プレーンは保存用に抽出したパッチバイト列そのものを Gate 1 に渡し、Gate 1 は使用したパッチの SHA-256 を結果に含めて返す。保存側の SHA-256 と一致しない場合は fail-closed（候補を Gate 1 失敗として扱う）。実行中の一時的な作業木変更は検証対象に影響しない。
+* **再現されない変更の監査記録**：候補の作業木にあって保存パッチから再現されないパス（ignored ファイル等）は `Gate1Result.non_reproduced_paths` に記録され、候補レコードの保存時に `candidates.gate1_non_reproduced_paths`（JSON 配列）へ永続化する。これが監査記録の正本であり、判定は再構築状態だけで行う（再現されないパスの存在そのものは失敗理由にしない）。
+
 ### 5.1 改変・追加禁止パスの厳格検査
 生成エージェントが既存テストを改変するだけでなく、**未追跡ファイル（Untracked）や新規追加ファイルとして偽装スクリプトや検証設定を上書き・配置すること**を確実に遮断する。
 
@@ -330,6 +333,7 @@ done < "$PROTECTED_LIST"
 schema_version: "v1"
 target_candidate_id: "cand-eval01-g4-iter1-s1"
 target_patch_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+review_request_id: "0123456789abcdef01234567"
 reviewer_model_id: "gemini-task-agent"
 decision: "APPROVE"
 confidence: "high"
@@ -339,12 +343,14 @@ findings:
     line: 42
     category: "scope_creep"
     description: "仕様外の軽微なコメント変更あり（動作影響なし）"
-    counterexample_or_evidence: ""
+    counterexample_or_evidence: "対象ファイルの差分で当該コメント行のみが変更されていることを確認した"
 unresolved_questions: []
 ```
 
 * **古い版への承認流用防止（必須検証ルール）**：
   オーケストレータはレビューコメント受信時、必ず `review.target_patch_sha256 == current_candidate.patch_sha256` を検証する。不一致の場合は `cloud_reviews.is_hash_valid = 0`、`candidates.gate2_decision = 'STALE_HASH'` として承認を**無条件に無効化**し、最新パッチに対する再レビューを要求する。
+* **依頼への結び付け（必須検証ルール）**：
+  レビュー返答の `review_request_id`（必須項目、24桁 hex）は、当該候補・当該パッチに対して発行され確定（COMMITTED）した最新のレビュー依頼／形式修正依頼の冪等キーと一致しなければならない。オーケストレータは確定済み依頼IDを取得できない場合（依頼が存在しない・未確定・当該パッチ向けの依頼が無い等）は**承認を通さず**、不一致と同じ扱い（`is_hash_valid = 0`、`STALE_HASH`、再レビュー要求）とする（fail-closed）。
 
 ### 6.3 Claims Ledger 出力フォーマット（`ledger_repo/claims/<run_id>.json`）
 将来のETRIEL型 `Claims Ledger` へ無変換でインポートできるよう、各ラン終了時に以下のJSONを出力してGitコミットする。

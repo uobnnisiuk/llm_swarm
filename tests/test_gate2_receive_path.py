@@ -853,6 +853,7 @@ class TestGate2ReceivePath(unittest.TestCase):
             candidate=cand,
             comment=comment,
             wait_time_sec=1.25,
+            expected_review_request_id=DEFAULT_TEST_REVIEW_REQUEST_ID,
         )
 
         self.assertTrue(outcome.is_authorized)

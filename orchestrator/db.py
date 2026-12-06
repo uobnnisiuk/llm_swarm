@@ -251,8 +251,9 @@ class SwarmDB:
                     candidate_id, run_id, iteration_no, worker_slot,
                     patch_path, patch_sha256, gate1_passed,
                     gate1_duration_sec, gate1_peak_rss_mib,
-                    gate2_decision, disposition, rejection_reason, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    gate2_decision, disposition, rejection_reason, created_at,
+                    gate1_non_reproduced_paths
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     cand.candidate_id,
@@ -268,6 +269,7 @@ class SwarmDB:
                     cand.disposition,
                     cand.rejection_reason,
                     cand.created_at,
+                    cand.gate1_non_reproduced_paths,
                 ),
             )
 

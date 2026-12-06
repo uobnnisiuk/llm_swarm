@@ -5,6 +5,7 @@ Reference: DESIGN.md Section 4 & 6.3, EXPERIMENT_PROTOCOL.md Section 2 & 4.
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import time
@@ -573,6 +574,7 @@ class RunStateMachine:
                             step_timeout_sec=rem_sec,
                             run_deadline_monotonic=run_deadline_mono,
                             base_sha=base_sha,
+                            patch_text=patch_text,
                         )
                         if g1_res.oom_killed:
                             return _finalize(
@@ -585,6 +587,34 @@ class RunStateMachine:
                                 reason=f"Gate 1 step timed out on {slot}",
                             )
                         _check_timeout()
+
+                        # CG-03: Fail closed if Gate 1 did not verify the exact saved patch bytes
+                        if g1_res.passed and (
+                            g1_res.patch_sha256 is None
+                            or g1_res.patch_sha256.lower() != patch_sha.lower()
+                        ):
+                            msg = (
+                                "[GATE1_FAIL:PATCH_SHA_MISMATCH] "
+                                f"Gate 1 verified patch_sha256={g1_res.patch_sha256!r} "
+                                f"!= saved patch_sha256={patch_sha!r}"
+                            )
+                            g1_res = Gate1Result(
+                                passed=False,
+                                exit_code=WORKDIR_MISMATCH_EXIT_CODE,
+                                duration_sec=g1_res.duration_sec,
+                                peak_rss_mib=g1_res.peak_rss_mib,
+                                failed_step="patch_consistency_check",
+                                error_hash=compute_error_hash(
+                                    "patch_consistency_check",
+                                    WORKDIR_MISMATCH_EXIT_CODE,
+                                    msg,
+                                    "",
+                                ),
+                                error_summary=msg,
+                                step_logs=g1_res.step_logs,
+                                non_reproduced_paths=g1_res.non_reproduced_paths,
+                                patch_sha256=g1_res.patch_sha256,
+                            )
 
                         # R3: Fail candidate if workdir changed during/after Gate 1 execution
                         if g1_res.passed:
@@ -609,6 +639,8 @@ class RunStateMachine:
                                     ),
                                     error_summary=msg,
                                     step_logs=g1_res.step_logs,
+                                    non_reproduced_paths=g1_res.non_reproduced_paths,
+                                    patch_sha256=g1_res.patch_sha256,
                                 )
 
                     cand_id = f"cand-{run_id}-i{iteration_no}-s{slot_idx}"
@@ -617,6 +649,11 @@ class RunStateMachine:
                     patch_abs.parent.mkdir(parents=True, exist_ok=True)
                     patch_abs.write_text(patch_text, encoding="utf-8")
                     patch_files_created.append(patch_abs)
+                    gate1_non_reproduced_json: str | None = (
+                        None
+                        if slot in slot_write_errors
+                        else json.dumps(g1_res.non_reproduced_paths)
+                    )
 
                     if g1_res.passed:
                         cand = CandidateRecord(
@@ -641,6 +678,7 @@ class RunStateMachine:
                             ),
                             rejection_reason=None,
                             created_at=utc_now_iso(),
+                            gate1_non_reproduced_paths=gate1_non_reproduced_json,
                         )
                         self.db.insert_candidate(cand)
                         passed_entries.append(
@@ -666,6 +704,7 @@ class RunStateMachine:
                             disposition=CandidateDisposition.REJECTED_BY_GATE1.value,
                             rejection_reason=g1_res.error_summary[:500],
                             created_at=utc_now_iso(),
+                            gate1_non_reproduced_paths=gate1_non_reproduced_json,
                         )
                         self.db.insert_candidate(cand)
                         failed_results.append((cand, g1_res, patch_text))
@@ -1078,7 +1117,7 @@ class RunStateMachine:
                     continue
                 elapsed_wait = round(time.monotonic() - wait_start, 4)
                 expected_req_id = self.cloud_client.latest_review_request_id(
-                    run_id, candidate.candidate_id
+                    run_id, candidate.candidate_id, candidate.patch_sha256
                 )
                 outcome = self.cloud_client.evaluate_review_comment(
                     run_id=run_id,

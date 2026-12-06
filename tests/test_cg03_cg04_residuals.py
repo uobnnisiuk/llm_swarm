@@ -477,7 +477,9 @@ class TestCG04EvaluateResiduals(unittest.TestCase):
             f"{self.cand.candidate_id}:{self.patch_sha[:12]}:iter-1",
         )
         self.assertEqual(
-            self.client.latest_review_request_id(self.run_id, self.cand.candidate_id),
+            self.client.latest_review_request_id(
+                self.run_id, self.cand.candidate_id, self.patch_sha
+            ),
             expected_initial,
         )
         self.assertIn(expected_initial, self.transport.list_comments(pr_id)[-1].body)
@@ -495,7 +497,9 @@ class TestCG04EvaluateResiduals(unittest.TestCase):
             f"{self.cand.candidate_id}:{self.patch_sha[:12]}:repair-1",
         )
         self.assertEqual(
-            self.client.latest_review_request_id(self.run_id, self.cand.candidate_id),
+            self.client.latest_review_request_id(
+                self.run_id, self.cand.candidate_id, self.patch_sha
+            ),
             expected_repair,
         )
         self.assertIn(expected_repair, self.transport.list_comments(pr_id)[-1].body)

@@ -129,6 +129,7 @@ class TestStep3IdempotencyAndCloudReview(unittest.TestCase):
             candidate=self.cand_v2,
             comment=stale_comment,
             wait_time_sec=42.5,
+            expected_review_request_id=DEFAULT_TEST_REVIEW_REQUEST_ID,
         )
 
         self.assertEqual(outcome.gate2_decision, Gate2Decision.STALE_HASH)
@@ -155,6 +156,7 @@ class TestStep3IdempotencyAndCloudReview(unittest.TestCase):
             candidate=self.cand_v2,
             comment=fresh_comment,
             wait_time_sec=30.0,
+            expected_review_request_id=DEFAULT_TEST_REVIEW_REQUEST_ID,
         )
         self.assertEqual(ok_outcome.gate2_decision, Gate2Decision.APPROVED)
         self.assertTrue(ok_outcome.is_hash_valid)
