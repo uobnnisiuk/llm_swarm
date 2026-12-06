@@ -96,8 +96,8 @@ CREATE TABLE IF NOT EXISTS cloud_reviews (
     candidate_id TEXT NOT NULL REFERENCES candidates(candidate_id),
     reviewed_patch_sha256 TEXT NOT NULL,    -- Must match candidates.patch_sha256 for validity
     reviewer_model_id TEXT NOT NULL,        -- e.g. 'gemini-task-agent', 'claude-reviewer'
-    decision TEXT NOT NULL CHECK (decision IN ('APPROVE', 'REQUEST_CHANGES', 'REFUTE_HYPOTHESIS')),
-    confidence TEXT NOT NULL CHECK (confidence IN ('high', 'medium', 'low')),
+    decision TEXT NOT NULL CHECK (decision IN ('APPROVE', 'REQUEST_CHANGES', 'REFUTE_HYPOTHESIS', 'ERROR')),
+    confidence TEXT NOT NULL CHECK (confidence IN ('high', 'medium', 'low', '')),
     remote_comment_id TEXT NOT NULL,        -- Isolated GitHub PR comment ID
     raw_review_path TEXT NOT NULL,          -- Raw review file path inside ledger_repo
     wait_time_sec REAL NOT NULL DEFAULT 0.0,

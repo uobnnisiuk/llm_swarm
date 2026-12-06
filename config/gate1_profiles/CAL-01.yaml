@@ -42,3 +42,7 @@ steps:
     command: "dotnet run --no-build -c Release --project src/FootprintSim.Cli -- evaluate --scenarios scenarios --seeds 0..19 --strategies all --output results/evaluation"
 cleanup_after_run:
   - "results"
+# Directories whose NEW contents during CI are build artifacts (see SR-11).
+build_artifact_dirs:
+  - "bin"
+  - "obj"

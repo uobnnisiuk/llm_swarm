@@ -30,6 +30,16 @@ TRUNCATION_MARKER = "\n... [TRUNCATED] ...\n"
 _BUILTIN_PROTECTED_PATTERNS: tuple[str, ...] = (
     r"(^|/)Directory\.Build\.(props|targets)$",
     r"\.(props|targets)$",
+    r"(^|/)\.editorconfig$",
+    r"(^|/)\.globalconfig$",
+    r"(^|/)Directory\.Build\.rsp$",
+    r"(^|/)global\.json$",
+    r"(^|/)nuget\.config$",
+    r"\.(csproj|vbproj|fsproj|vcxproj)\.user$",
+    r"\.runsettings$",
+    r"(^|/)\.config/dotnet-tools\.json$",
+    r"(^|/)\.gitignore$",
+    r"\.(fsproj|vbproj|vcxproj)$",
 )
 _FALLBACK_PROTECTED_PATTERNS: tuple[str, ...] = (
     r"^\.github/",

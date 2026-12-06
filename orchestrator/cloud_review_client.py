@@ -1237,16 +1237,6 @@ class CloudReviewClient:
                 feedback_summary=f"Unauthorized reviewer login: {comment.author!r}",
             )
 
-        try:
-            parsed = parse_structured_review_yaml(comment.body)
-        except ReviewFormatError as exc:
-            return ReviewEvaluationOutcome(
-                gate2_decision=Gate2Decision.ERROR,
-                is_hash_valid=False,
-                format_error=str(exc),
-                feedback_summary=f"Malformed reviewer YAML: {exc}",
-            )
-
         existing_records = (
             [
                 rev
@@ -1257,6 +1247,42 @@ class CloudReviewClient:
             else []
         )
         existing_record = existing_records[-1] if existing_records else None
+
+        try:
+            parsed = parse_structured_review_yaml(comment.body)
+        except ReviewFormatError as exc:
+            record: CloudReviewRecord | None = None
+            if comment.comment_id:
+                if existing_record is not None:
+                    record = existing_record
+                else:
+                    review_id = f"rev-{uuid.uuid4().hex[:12]}"
+                    reviews_dir = self.ledger_repo_dir / "reviews"
+                    reviews_dir.mkdir(parents=True, exist_ok=True)
+                    raw_rel = f"reviews/{review_id}.md"
+                    (self.ledger_repo_dir / raw_rel).write_text(comment.body, encoding="utf-8")
+                    record = CloudReviewRecord(
+                        review_id=review_id,
+                        run_id=run_id,
+                        candidate_id=candidate.candidate_id,
+                        reviewed_patch_sha256=candidate.patch_sha256,
+                        reviewer_model_id=expected_model_id,
+                        decision=Gate2Decision.ERROR.value,
+                        confidence="",
+                        remote_comment_id=comment.comment_id,
+                        raw_review_path=raw_rel,
+                        wait_time_sec=round(wait_time_sec, 4),
+                        is_hash_valid=0,
+                        created_at=utc_now_iso(),
+                    )
+                    self.db.insert_cloud_review(record)
+            return ReviewEvaluationOutcome(
+                gate2_decision=Gate2Decision.ERROR,
+                is_hash_valid=False,
+                review_record=record,
+                format_error=str(exc),
+                feedback_summary=f"Malformed reviewer YAML: {exc}",
+            )
 
         if existing_record is None:
             review_id = f"rev-{uuid.uuid4().hex[:12]}"

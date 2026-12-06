@@ -63,6 +63,16 @@ ALL_TOUCHED=$(
 BUILTIN_BUILD_PATTERNS=(
   '(^|/)Directory\.Build\.(props|targets)$'
   '\.(props|targets)$'
+  '(^|/)\.editorconfig$'
+  '(^|/)\.globalconfig$'
+  '(^|/)Directory\.Build\.rsp$'
+  '(^|/)global\.json$'
+  '(^|/)nuget\.config$'
+  '\.(csproj|vbproj|fsproj|vcxproj)\.user$'
+  '\.runsettings$'
+  '(^|/)\.config/dotnet-tools\.json$'
+  '(^|/)\.gitignore$'
+  '\.(fsproj|vbproj|vcxproj)$'
 )
 for bpat in "${BUILTIN_BUILD_PATTERNS[@]}"; do
   if [[ -n "$ALL_TOUCHED" ]] && printf '%s\n' "$ALL_TOUCHED" | grep -Eiq "$bpat"; then

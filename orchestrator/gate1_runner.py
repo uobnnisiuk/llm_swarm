@@ -25,6 +25,16 @@ WORKDIR_MISMATCH_EXIT_CODE = 11
 BUILTIN_PROTECTED_PATTERNS: tuple[str, ...] = (
     r"(^|/)Directory\.Build\.(props|targets)$",
     r"\.(props|targets)$",
+    r"(^|/)\.editorconfig$",
+    r"(^|/)\.globalconfig$",
+    r"(^|/)Directory\.Build\.rsp$",
+    r"(^|/)global\.json$",
+    r"(^|/)nuget\.config$",
+    r"\.(csproj|vbproj|fsproj|vcxproj)\.user$",
+    r"\.runsettings$",
+    r"(^|/)\.config/dotnet-tools\.json$",
+    r"(^|/)\.gitignore$",
+    r"\.(fsproj|vbproj|vcxproj)$",
 )
 
 
@@ -51,6 +61,7 @@ class Gate1Result:
     termination_category: str = "normal"
     non_reproduced_paths: list[str] = field(default_factory=list)
     patch_sha256: str | None = None
+    build_artifact_paths: list[str] = field(default_factory=list)
 
 
 def resolve_trusted_base_sha(workdir: Path, base_sha: str | None = None) -> str:
@@ -214,6 +225,21 @@ def diff_workdir_states(before: dict[str, str], after: dict[str, str]) -> list[s
         if before.get(key) != after.get(key):
             changed.append(key)
     return changed
+
+
+def _is_declared_build_artifact(
+    path: str,
+    pre_state: dict[str, str],
+    post_state: dict[str, str],
+    artifact_names: frozenset[str],
+) -> bool:
+    """Return True if path is a NEW path under (or equal to) a declared build artifact directory."""
+    if not artifact_names or path in pre_state:
+        return False
+    parts = path.split("/")
+    if any(part in artifact_names for part in parts[:-1]):
+        return True
+    return post_state.get(path) == "dir" and parts[-1] in artifact_names
 
 
 def extract_candidate_patch(
@@ -481,6 +507,34 @@ class Gate1Runner:
                 termination_category="non_zero_exit",
             )
 
+        raw_artifact_dirs = profile.get("build_artifact_dirs")
+        if raw_artifact_dirs is None:
+            artifact_names: frozenset[str] = frozenset()
+        else:
+            if not isinstance(raw_artifact_dirs, list) or any(
+                not isinstance(entry, str)
+                or not entry.strip()
+                or "/" in entry
+                or "\\" in entry
+                or entry in (".", "..")
+                for entry in raw_artifact_dirs
+            ):
+                msg = (
+                    "[GATE1_FAIL:INVALID_BUILD_ARTIFACT_DIRS] "
+                    f"build_artifact_dirs must be a list of single non-empty directory names: {profile_path}"
+                )
+                return Gate1Result(
+                    passed=False,
+                    exit_code=2,
+                    duration_sec=0.0,
+                    peak_rss_mib=None,
+                    failed_step="profile_validation",
+                    error_hash=compute_error_hash("profile_validation", 2, msg, ""),
+                    error_summary=msg,
+                    termination_category="non_zero_exit",
+                )
+            artifact_names = frozenset(raw_artifact_dirs)
+
         try:
             if patch_text is None:
                 effective_patch_text, effective_patch_sha256 = extract_candidate_patch(
@@ -668,7 +722,15 @@ class Gate1Runner:
                         shutil.rmtree(target, ignore_errors=True)
 
             post_state = snapshot_workdir_state(clean_dir)
-            changed_paths = diff_workdir_states(pre_state, post_state)
+            raw_changed_paths = diff_workdir_states(pre_state, post_state)
+            build_artifact_paths: list[str] = []
+            changed_paths: list[str] = []
+            for p in raw_changed_paths:
+                if _is_declared_build_artifact(p, pre_state, post_state, artifact_names):
+                    build_artifact_paths.append(p)
+                else:
+                    changed_paths.append(p)
+            build_artifact_paths.sort()
             if changed_paths:
                 msg = (
                     "[GATE1_FAIL:WORKDIR_STATE_MISMATCH] "
@@ -689,6 +751,7 @@ class Gate1Runner:
                     termination_category="non_zero_exit",
                     non_reproduced_paths=non_reproduced_paths,
                     patch_sha256=effective_patch_sha256,
+                    build_artifact_paths=build_artifact_paths,
                 )
 
             rem_final = _remaining_budget_sec()
@@ -705,4 +768,5 @@ class Gate1Runner:
                 termination_category="normal",
                 non_reproduced_paths=non_reproduced_paths,
                 patch_sha256=effective_patch_sha256,
+                build_artifact_paths=build_artifact_paths,
             )

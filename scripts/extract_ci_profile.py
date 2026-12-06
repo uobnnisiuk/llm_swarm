@@ -97,6 +97,7 @@ def build_profile(
         },
         "steps": extracted_steps,
         "cleanup_after_run": ["results"],
+        "build_artifact_dirs": ["bin", "obj"],
     }
 
 

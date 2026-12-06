@@ -68,3 +68,40 @@
   2. その際、`cloud_reviews.reviewer_model_id` 列には allowlist 側の期待値を記録し、レビュー者の自己申告値は生返答ファイル（`reviews/`）でのみ参照する。
   3. モデル ID 不一致の返答に含まれるトークン（`token_usage`）はランのトークン集計に数えない。
 * **留意点**：DB から `is_hash_valid=0` を条件に「古い版の承認を無効化した件数」（AT-11 の観点）を数える場合、モデル ID 不一致の件数も混ざる。区別用の列は追加しない。
+
+### SR-11: Gate 1 ワークスペース整合性検査からの宣言済みビルド成果物の除外（SWARM-ADV-5）
+* **該当箇所**：`DESIGN.md` 第5節（Gate 1 実行）、CG-03 R3（Gate 1 実行前後のワークスペース整合性検査）
+* **理由**：実 CI プロファイル（`CAL-01.yaml` / `CAL-02.yaml`）は `dotnet restore`・`dotnet build` を実行し、.NET SDK は既定で各プロジェクト配下に `bin/`・`obj/` を生成する。`Gate1Runner.run` が実行前後のスナップショット比較で `.git` 以外の全パスを無条件に不一致（exit 11 / `WORKDIR_STATE_MISMATCH`）としていたため、正しい候補であっても Gate 1 を必ず失敗する問題があった（SWARM-ADV-5）。
+* **修正内容**：
+  1. 信頼側（オーケストレータの `config/gate1_profiles/`）のプロファイルに `build_artifact_dirs`（単一ディレクトリ名のリスト、実プロファイルでは `["bin", "obj"]`）を宣言できるようにし、不正な値（非リスト、空文字列、`/`・`\` を含む要素等）は `profile_validation`（exit 2 / `[GATE1_FAIL:INVALID_BUILD_ARTIFACT_DIRS]`）で fail-closed に拒否する。
+  2. `Gate1Runner.run` の実行前後比較では、実行前スナップショット（`pre_state`）に存在しなかった新規パスに限り、親ディレクトリ要素が宣言ディレクトリ名と一致するパス、またはパス自体がディレクトリであり末尾要素が宣言ディレクトリ名と一致するパスをビルド成果物として比較から除外する（既存ファイルの改変・削除、ファイル名自体が `bin`/`obj` と一致するだけの新規ファイル、および宣言のないプロファイルでの全変更は従来どおり exit 11 で失敗とする）。
+  3. 除外されたパスはソート済みリストとして `Gate1Result.build_artifact_paths` に監査記録として残し（成功・不一致失敗の双方で記録）、`RunStateMachine` での `Gate1Result` 再構築時にも引き継ぐ。候補はプロファイルを変更できないため、信頼境界は維持される。
+* **不採用案とその理由**：
+  * **後片付け（`cleanup_after_run`）方式**：成果物は各プロジェクト配下にネストして生成される（`src/<proj>/bin` 等）ため字句パス列挙では列挙しきれず、またコンテナが root で生成した成果物を非 root のオーケストレータが削除できない懸念が残るため不採用とした。
+  * **比較対象を tracked＋保護パスのみに限定する方式**：CI 実行中に生成された成果物以外の新規ファイル（意図しない生成物や改変の痕跡）の検出まで失われ、CG-03 R3 の目的を弱めるため不採用とした。
+* **留意点**：本修正の自動試験は偽 `dotnet` によるオフライン再現で確認しており、実 .NET SDK および Docker コンテナ環境での動作確認は実機受入試験（AT-06）の範囲であり未確認である。
+
+### SR-12: パース不能なレビュー返答の `cloud_reviews.is_hash_valid=0`・`decision='ERROR'` 記録（SWARM-ADV-4 回帰）
+* **該当箇所**：`DESIGN.md` 第3節・第6.2節 `cloud_reviews` スキーマおよび SR-02・SR-10（無効返答の永続化と `is_hash_valid=0` 記録）
+* **理由**：allowlist 登録済みレビュー者からのパース不能な返答（`ReviewFormatError`）を `cloud_reviews` に記録しないまま形式修正依頼を送ると、再起動後の再開時に `seen_comment_ids` へ含まれず「未見コメント」として再評価され、形式修正カウンタ（`format_repairs`）が二重に進んで正当なレビュー過程が上限超過で打ち切られる（SWARM-ADV-4 回帰）。
+* **修正内容**：
+  1. SR-10 への意味追加として、allowlist 登録済みレビュー者からのパース不能な返答（`comment.comment_id` が非空の場合）も、生返答を `reviews/<review_id>.md` に保存したうえで `cloud_reviews` に `is_hash_valid=0`、`decision='ERROR'`、`confidence=''`（パース不能のため申告なし）、`reviewed_patch_sha256=candidate.patch_sha256`、`reviewer_model_id=allowlist期待値` として永続化する（同一 `remote_comment_id` の既存記録がある場合は重複挿入せず既存記録を再利用する）。
+  2. `state/schema.sql` の `cloud_reviews` テーブルの `CHECK` 制約を拡張し、`decision` に `'ERROR'`、`confidence` に `''` を許可する。
+  3. パース不能な返答に `token_usage` は存在しないためトークン集計には数えない。また、allowlist 未登録レビュー者の返答は従来どおり無視し、`cloud_reviews` へ記録しない。
+* **留意点**：`state/schema.sql` は DB 初期化時に `CREATE TABLE IF NOT EXISTS` で適用されるため、旧スキーマで作成済みの DB ファイルには自動では反映されない。実機受入はまだ開始しておらず実ランの DB は存在しないため、Stage A 以降は新スキーマで新規作成される前提でよい。また SR-10 と同様、`is_hash_valid=0` を条件に集計する場合はハッシュ不一致・モデル ID 不一致・パース不能エラーが混在する点に留意する。
+
+### SR-13: .NET ツールチェーン設定ファイル・ネストした `.gitignore`・非 C# プロジェクトファイルの保護対象追加（SWARM-ADV-6）
+* **該当箇所**：`AGENTS.md` §3（保護パス）、CG-03 の保護境界（`orchestrator/gate1_runner.py`・`orchestrator/llm_client.py`・`scripts/check_protected_paths.sh` のビルトイン保護パターン）
+* **理由**：.NET ツールチェーンが読みうる設定ファイルはビルド・整形・テストの挙動を変えうるため、`Directory.Build.props` / `Directory.Build.targets` と同様に候補の変更対象から外す必要がある（SWARM-ADV-6）。また、`config/protected_paths.txt` の `NuGet.Config` は大文字小文字を区別するため小文字の `nuget.config` を取りこぼす点、およびネストした `.gitignore` や `.fsproj`/`.vbproj`/`.vcxproj` も同様の保護対象とする必要がある。
+* **修正内容**：以下の10パターンを、大文字小文字を区別しない照合を行う3か所の定義（`orchestrator/gate1_runner.py` の `BUILTIN_PROTECTED_PATTERNS`、`orchestrator/llm_client.py` の `_BUILTIN_PROTECTED_PATTERNS`、`scripts/check_protected_paths.sh` の `BUILTIN_BUILD_PATTERNS`）すべてに追加した（`config/protected_paths.txt` は変更せず、既存パターンの削除・緩和も行わない）。
+  * `(^|/)\.editorconfig$`
+  * `(^|/)\.globalconfig$`
+  * `(^|/)Directory\.Build\.rsp$`
+  * `(^|/)global\.json$`
+  * `(^|/)nuget\.config$`
+  * `\.(csproj|vbproj|fsproj|vcxproj)\.user$`
+  * `\.runsettings$`
+  * `(^|/)\.config/dotnet-tools\.json$`
+  * `(^|/)\.gitignore$`
+  * `\.(fsproj|vbproj|vcxproj)$`
+* **留意点**：各ファイルが `dotnet` の挙動へ実際にどの範囲で効くかは個別には未検証であり、本変更は「ビルド・整形・テストの挙動を変えうる設定ファイルは候補が変更できない保護対象とする」という防御側の判断として一括で保護対象に含めたものである。

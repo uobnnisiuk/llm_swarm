@@ -489,7 +489,14 @@ class TestGate2ReceivePath(unittest.TestCase):
         self.assertEqual(res.agent_verdict, AgentVerdict.CLAIMED_VERIFIED.value)
         self.assertEqual(gh.format_repair_count(), 1)
         cand = self.db.list_candidates_for_run("run-c")[-1]
-        self.assertEqual(len(self.db.list_cloud_reviews(cand.candidate_id)), 1)
+        reviews = self.db.list_cloud_reviews(cand.candidate_id)
+        self.assertEqual(len(reviews), 2)
+        valid_reviews = [r for r in reviews if r.is_hash_valid == 1]
+        invalid_reviews = [r for r in reviews if r.is_hash_valid == 0]
+        self.assertEqual(len(valid_reviews), 1)
+        self.assertEqual(valid_reviews[0].decision, "APPROVE")
+        self.assertEqual(len(invalid_reviews), 1)
+        self.assertEqual(invalid_reviews[0].decision, Gate2Decision.ERROR.value)
 
     def test_d_stale_approve_mismatched_candidate_id_or_patch_hash_not_recorded_as_decision(
         self,
@@ -750,8 +757,13 @@ class TestGate2ReceivePath(unittest.TestCase):
         self.assertEqual(gh.format_repair_count(), 1)
         cand = self.db.list_candidates_for_run("run-refute")[-1]
         reviews = self.db.list_cloud_reviews(cand.candidate_id)
-        self.assertEqual(len(reviews), 1)
-        self.assertEqual(reviews[0].decision, "REFUTE_HYPOTHESIS")
+        self.assertEqual(len(reviews), 2)
+        valid_reviews = [r for r in reviews if r.is_hash_valid == 1]
+        invalid_reviews = [r for r in reviews if r.is_hash_valid == 0]
+        self.assertEqual(len(valid_reviews), 1)
+        self.assertEqual(valid_reviews[0].decision, "REFUTE_HYPOTHESIS")
+        self.assertEqual(len(invalid_reviews), 1)
+        self.assertEqual(invalid_reviews[0].decision, Gate2Decision.ERROR.value)
 
     def test_cg04_strict_field_validation_rejects_whitespace_tabs_newlines_control_chars(
         self,
@@ -2228,6 +2240,359 @@ class TestGate2ReceivePath(unittest.TestCase):
             self.assertEqual(len(after_rows), 1)
             self.assertEqual(after_rows[0].review_id, original_review_id)
             self.assertEqual(after_rows[0].raw_review_path, original_raw_path)
+
+    def test_adv4_malformed_yaml_twice_crash_while_waiting_after_repair2_resumes_to_verified(
+        self,
+    ) -> None:
+        """SWARM-ADV-4 regression (m2): 2 malformed YAML replies + crash while waiting after repair #2 resumes without double-counting and reaches CLAIMED_VERIFIED."""
+        run_id = "run-adv4-malformed-m2"
+        self._enqueue_g2_run(run_id)
+        allowlist = {"claude-reviewer-bot": "claude-reviewer"}
+        transport = _ReceivePathGitHubCLITransport("example-org/isolated-review")
+        malformed_yaml = "```yaml\ntarget_candidate_id: [broken\n```\n"
+        state = {"malformed_count": 0, "approve_sent": False, "crashed": False}
+
+        def _handle_list_comments(gh: _FakeGHCLI, pr_id: str) -> None:
+            if not gh.has_review_request():
+                return
+            cands = self.db.list_candidates_for_run(run_id)
+            if not cands:
+                return
+            cand = cands[-1]
+            if state["malformed_count"] == 0:
+                gh.add_comment(pr_id, "claude-reviewer-bot", malformed_yaml)
+                state["malformed_count"] = 1
+            elif gh.format_repair_count() == 1 and state["malformed_count"] == 1:
+                gh.add_comment(pr_id, "claude-reviewer-bot", malformed_yaml)
+                state["malformed_count"] = 2
+            elif (
+                state["crashed"]
+                and gh.format_repair_count() == 2
+                and not state["approve_sent"]
+            ):
+                gh.add_comment(
+                    pr_id,
+                    "claude-reviewer-bot",
+                    _make_review_yaml(
+                        candidate_id=cand.candidate_id,
+                        patch_sha=cand.patch_sha256,
+                        reviewer_model_id="claude-reviewer",
+                        review_request_id=compute_idem_key(
+                            run_id,
+                            "POST_FORMAT_REPAIR",
+                            f"{cand.candidate_id}:{cand.patch_sha256[:12]}:repair-2",
+                        ),
+                        decision="APPROVE",
+                    ),
+                )
+                state["approve_sent"] = True
+
+        fake_gh = _FakeGHCLI(
+            orch_login="orch-bot",
+            on_list_comments=_handle_list_comments,
+        )
+        real_sleep = time.sleep
+
+        def _fake_sleep(sec: float) -> None:
+            if fake_gh.in_gate2_polling:
+                if fake_gh.format_repair_count() >= 2 and not state["crashed"]:
+                    state["crashed"] = True
+                    raise SystemExit(137)
+                return
+            real_sleep(sec)
+
+        cloud_client1 = CloudReviewClient(
+            self.db,
+            transport,
+            self.sync.ledger_repo_dir,
+            reviewer_allowlist=allowlist,
+        )
+        sm1 = self._make_hookless_state_machine(
+            run_id=run_id, cloud_client=cloud_client1
+        )
+        with (
+            patch.object(transport, "_gh", side_effect=fake_gh),
+            patch("orchestrator.state_machine.time.sleep", side_effect=_fake_sleep),
+        ):
+            with self.assertRaises(SystemExit):
+                sm1.execute_run(run_id)
+
+        self.assertTrue(state["crashed"])
+        self.assertEqual(fake_gh.format_repair_count(), 2)
+
+        cloud_client2 = CloudReviewClient(
+            self.db,
+            transport,
+            self.sync.ledger_repo_dir,
+            reviewer_allowlist=allowlist,
+        )
+        sm2 = self._make_hookless_state_machine(
+            run_id=run_id, cloud_client=cloud_client2
+        )
+        with (
+            patch.object(transport, "_gh", side_effect=fake_gh),
+            patch("orchestrator.state_machine.time.sleep", side_effect=_fake_sleep),
+        ):
+            reconcile_on_startup(self.db, self.sync, cloud_client=cloud_client2)
+            res = sm2.execute_run(run_id)
+
+        self.assertEqual(res.agent_verdict, AgentVerdict.CLAIMED_VERIFIED.value)
+        self.assertEqual(fake_gh.format_repair_count(), 2)
+        cand = self.db.list_candidates_for_run(run_id)[-1]
+        reviews = self.db.list_cloud_reviews(cand.candidate_id)
+        self.assertEqual(len(reviews), 3)
+        self.assertEqual(
+            len([r for r in reviews if r.is_hash_valid == 0 and r.decision == Gate2Decision.ERROR.value]),
+            2,
+        )
+        self.assertEqual(
+            len([r for r in reviews if r.is_hash_valid == 1 and r.decision == "APPROVE"]),
+            1,
+        )
+
+    def test_adv4_model_mismatch_then_malformed_crash_during_repair2_post_resumes_to_verified(
+        self,
+    ) -> None:
+        """SWARM-ADV-4 regression (m3): model mismatch -> malformed YAML -> crash during repair #2 post -> resume commits repair #2 once and reaches CLAIMED_VERIFIED."""
+        run_id = "run-adv4-malformed-m3"
+        self._enqueue_g2_run(run_id)
+        allowlist = {"claude-reviewer-bot": "claude-reviewer"}
+        transport = _ReceivePathGitHubCLITransport("example-org/isolated-review")
+        malformed_yaml = "```yaml\ntarget_candidate_id: [broken\n```\n"
+        state = {"stage": 0, "approve_sent": False, "crashed": False}
+
+        def _handle_list_comments(gh: _FakeGHCLI, pr_id: str) -> None:
+            if not gh.has_review_request():
+                return
+            cands = self.db.list_candidates_for_run(run_id)
+            if not cands:
+                return
+            cand = cands[-1]
+            if state["stage"] == 0:
+                gh.add_comment(
+                    pr_id,
+                    "claude-reviewer-bot",
+                    _make_review_yaml(
+                        candidate_id=cand.candidate_id,
+                        patch_sha=cand.patch_sha256,
+                        reviewer_model_id="claude-reviewe",
+                        decision="APPROVE",
+                    ),
+                )
+                state["stage"] = 1
+            elif gh.format_repair_count() == 1 and state["stage"] == 1:
+                gh.add_comment(pr_id, "claude-reviewer-bot", malformed_yaml)
+                state["stage"] = 2
+            elif gh.format_repair_count() >= 2 and not state["approve_sent"]:
+                gh.add_comment(
+                    pr_id,
+                    "claude-reviewer-bot",
+                    _make_review_yaml(
+                        candidate_id=cand.candidate_id,
+                        patch_sha=cand.patch_sha256,
+                        reviewer_model_id="claude-reviewer",
+                        review_request_id=compute_idem_key(
+                            run_id,
+                            "POST_FORMAT_REPAIR",
+                            f"{cand.candidate_id}:{cand.patch_sha256[:12]}:repair-2",
+                        ),
+                        decision="APPROVE",
+                    ),
+                )
+                state["approve_sent"] = True
+
+        fake_gh = _FakeGHCLI(
+            orch_login="orch-bot",
+            on_list_comments=_handle_list_comments,
+        )
+        real_sleep = time.sleep
+
+        def _fake_sleep(sec: float) -> None:
+            if fake_gh.in_gate2_polling:
+                return
+            real_sleep(sec)
+
+        orig_post_comment = transport.post_comment
+
+        def _crash_on_second_repair_post_comment(pr_id: str, body: str) -> str:
+            if "Review Format Repair Request (#2)" in body and not state["crashed"]:
+                state["crashed"] = True
+                raise SystemExit(137)
+            return orig_post_comment(pr_id, body)
+
+        cloud_client1 = CloudReviewClient(
+            self.db,
+            transport,
+            self.sync.ledger_repo_dir,
+            reviewer_allowlist=allowlist,
+        )
+        sm1 = self._make_hookless_state_machine(
+            run_id=run_id, cloud_client=cloud_client1
+        )
+        with (
+            patch.object(transport, "_gh", side_effect=fake_gh),
+            patch.object(
+                transport,
+                "post_comment",
+                side_effect=_crash_on_second_repair_post_comment,
+            ),
+            patch("orchestrator.state_machine.time.sleep", side_effect=_fake_sleep),
+        ):
+            with self.assertRaises(SystemExit):
+                sm1.execute_run(run_id)
+
+        self.assertTrue(state["crashed"])
+        self.assertEqual(fake_gh.format_repair_count(), 1)
+        repair_ops_after_crash = self.db._conn.execute(
+            "SELECT * FROM external_ops WHERE run_id = ? AND logical_op_type = 'POST_FORMAT_REPAIR' ORDER BY created_at, idem_key",
+            (run_id,),
+        ).fetchall()
+        self.assertEqual(len(repair_ops_after_crash), 2)
+        status_by_repair = {
+            str(op["target_ref"]).split(":", 2)[2]: op["status"]
+            for op in repair_ops_after_crash
+        }
+        self.assertEqual(
+            status_by_repair.get("repair-1"), ExternalOpStatus.COMMITTED.value
+        )
+        self.assertEqual(
+            status_by_repair.get("repair-2"), ExternalOpStatus.PENDING.value
+        )
+
+        cloud_client2 = CloudReviewClient(
+            self.db,
+            transport,
+            self.sync.ledger_repo_dir,
+            reviewer_allowlist=allowlist,
+        )
+        sm2 = self._make_hookless_state_machine(
+            run_id=run_id, cloud_client=cloud_client2
+        )
+        with (
+            patch.object(transport, "_gh", side_effect=fake_gh),
+            patch("orchestrator.state_machine.time.sleep", side_effect=_fake_sleep),
+        ):
+            reconcile_on_startup(self.db, self.sync, cloud_client=cloud_client2)
+            res = sm2.execute_run(run_id)
+
+        self.assertEqual(res.agent_verdict, AgentVerdict.CLAIMED_VERIFIED.value)
+        repair2_bodies = [
+            b for b in fake_gh.posted_bodies if "Review Format Repair Request (#2)" in b
+        ]
+        self.assertEqual(len(repair2_bodies), 1)
+        self.assertEqual(fake_gh.format_repair_count(), 2)
+        repair_ops_after_resume = self.db._conn.execute(
+            "SELECT * FROM external_ops WHERE run_id = ? AND logical_op_type = 'POST_FORMAT_REPAIR' ORDER BY created_at, idem_key",
+            (run_id,),
+        ).fetchall()
+        self.assertEqual(len(repair_ops_after_resume), 2)
+        ops_by_repair = {
+            str(op["target_ref"]).split(":", 2)[2]: op
+            for op in repair_ops_after_resume
+        }
+        self.assertEqual(
+            ops_by_repair["repair-2"]["status"], ExternalOpStatus.COMMITTED.value
+        )
+        self.assertTrue(ops_by_repair["repair-2"]["remote_id"])
+
+    def test_adv4_malformed_yaml_once_crash_while_waiting_after_repair1_resumes_without_extra_repair(
+        self,
+    ) -> None:
+        """SWARM-ADV-4 regression (m1): 1 malformed YAML reply + crash while waiting after repair #1 resumes and reaches CLAIMED_VERIFIED without posting repair #2."""
+        run_id = "run-adv4-malformed-m1"
+        self._enqueue_g2_run(run_id)
+        allowlist = {"claude-reviewer-bot": "claude-reviewer"}
+        transport = _ReceivePathGitHubCLITransport("example-org/isolated-review")
+        malformed_yaml = "```yaml\ntarget_candidate_id: [broken\n```\n"
+        state = {"malformed_sent": False, "approve_sent": False, "crashed": False}
+
+        def _handle_list_comments(gh: _FakeGHCLI, pr_id: str) -> None:
+            if not gh.has_review_request():
+                return
+            cands = self.db.list_candidates_for_run(run_id)
+            if not cands:
+                return
+            cand = cands[-1]
+            if not state["malformed_sent"]:
+                gh.add_comment(pr_id, "claude-reviewer-bot", malformed_yaml)
+                state["malformed_sent"] = True
+            elif (
+                state["crashed"]
+                and gh.format_repair_count() == 1
+                and not state["approve_sent"]
+            ):
+                gh.add_comment(
+                    pr_id,
+                    "claude-reviewer-bot",
+                    _make_review_yaml(
+                        candidate_id=cand.candidate_id,
+                        patch_sha=cand.patch_sha256,
+                        reviewer_model_id="claude-reviewer",
+                        review_request_id=compute_idem_key(
+                            run_id,
+                            "POST_FORMAT_REPAIR",
+                            f"{cand.candidate_id}:{cand.patch_sha256[:12]}:repair-1",
+                        ),
+                        decision="APPROVE",
+                    ),
+                )
+                state["approve_sent"] = True
+
+        fake_gh = _FakeGHCLI(
+            orch_login="orch-bot",
+            on_list_comments=_handle_list_comments,
+        )
+        real_sleep = time.sleep
+
+        def _fake_sleep(sec: float) -> None:
+            if fake_gh.in_gate2_polling:
+                if fake_gh.format_repair_count() >= 1 and not state["crashed"]:
+                    state["crashed"] = True
+                    raise SystemExit(137)
+                return
+            real_sleep(sec)
+
+        cloud_client1 = CloudReviewClient(
+            self.db,
+            transport,
+            self.sync.ledger_repo_dir,
+            reviewer_allowlist=allowlist,
+        )
+        sm1 = self._make_hookless_state_machine(
+            run_id=run_id, cloud_client=cloud_client1
+        )
+        with (
+            patch.object(transport, "_gh", side_effect=fake_gh),
+            patch("orchestrator.state_machine.time.sleep", side_effect=_fake_sleep),
+        ):
+            with self.assertRaises(SystemExit):
+                sm1.execute_run(run_id)
+
+        self.assertTrue(state["crashed"])
+        self.assertEqual(fake_gh.format_repair_count(), 1)
+
+        cloud_client2 = CloudReviewClient(
+            self.db,
+            transport,
+            self.sync.ledger_repo_dir,
+            reviewer_allowlist=allowlist,
+        )
+        sm2 = self._make_hookless_state_machine(
+            run_id=run_id, cloud_client=cloud_client2
+        )
+        with (
+            patch.object(transport, "_gh", side_effect=fake_gh),
+            patch("orchestrator.state_machine.time.sleep", side_effect=_fake_sleep),
+        ):
+            reconcile_on_startup(self.db, self.sync, cloud_client=cloud_client2)
+            res = sm2.execute_run(run_id)
+
+        self.assertEqual(res.agent_verdict, AgentVerdict.CLAIMED_VERIFIED.value)
+        self.assertEqual(fake_gh.format_repair_count(), 1)
+        repair2_bodies = [
+            b for b in fake_gh.posted_bodies if "Review Format Repair Request (#2)" in b
+        ]
+        self.assertEqual(len(repair2_bodies), 0)
 
 
 if __name__ == "__main__":

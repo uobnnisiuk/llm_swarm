@@ -614,6 +614,7 @@ class RunStateMachine:
                                 step_logs=g1_res.step_logs,
                                 non_reproduced_paths=g1_res.non_reproduced_paths,
                                 patch_sha256=g1_res.patch_sha256,
+                                build_artifact_paths=g1_res.build_artifact_paths,
                             )
 
                         # R3: Fail candidate if workdir changed during/after Gate 1 execution
@@ -641,6 +642,7 @@ class RunStateMachine:
                                     step_logs=g1_res.step_logs,
                                     non_reproduced_paths=g1_res.non_reproduced_paths,
                                     patch_sha256=g1_res.patch_sha256,
+                                    build_artifact_paths=g1_res.build_artifact_paths,
                                 )
 
                     cand_id = f"cand-{run_id}-i{iteration_no}-s{slot_idx}"
