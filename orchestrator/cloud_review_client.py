@@ -41,8 +41,10 @@ from orchestrator.models import (
 
 YAML_FENCE_RE = re.compile(r"```ya?ml\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 STRICT_FIELD_FORBIDDEN_RE = re.compile(r"[\s\x00-\x1f\x7f-\x9f]")
+REVIEW_REQUEST_ID_RE = re.compile(r"^[0-9a-f]{24}$")
 VALID_REVIEW_DECISIONS = frozenset({"APPROVE", "REQUEST_CHANGES", "REFUTE_HYPOTHESIS"})
 VALID_CONFIDENCES = frozenset({"high", "medium", "low"})
+VALID_FINDING_SEVERITIES = frozenset({"critical", "major", "minor", "info"})
 DEFAULT_REVIEWER_ALLOWLIST_PATH = (
     Path(__file__).resolve().parent.parent / "config" / "reviewer_allowlist.yaml"
 )
@@ -50,6 +52,35 @@ DEFAULT_REVIEWER_ALLOWLIST_PATH = (
 
 class ReviewFormatError(ValueError):
     """Raised when a cloud reviewer comment cannot be parsed into schema v1 YAML."""
+
+
+class _StrictYAMLReviewLoader(yaml.SafeLoader):
+    """SafeLoader subclass that rejects duplicate mapping keys."""
+
+
+def _construct_mapping_no_duplicates(
+    loader: _StrictYAMLReviewLoader,
+    node: yaml.nodes.MappingNode,
+    deep: bool = False,
+) -> dict[Any, Any]:
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        try:
+            already_present = key in mapping
+        except TypeError as exc:
+            raise ReviewFormatError(f"Unhashable YAML mapping key: {key!r}") from exc
+        if already_present:
+            raise ReviewFormatError(f"Duplicate YAML key: {key!r}")
+        value = loader.construct_object(value_node, deep=deep)
+        mapping[key] = value
+    return mapping
+
+
+_StrictYAMLReviewLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_mapping_no_duplicates,
+)
 
 
 @dataclass
@@ -68,6 +99,7 @@ class ParsedCloudReview:
     reviewer_model_id: str
     decision: str
     confidence: str
+    review_request_id: str = ""
     findings: list[dict[str, Any]] = field(default_factory=list)
     unresolved_questions: list[str] = field(default_factory=list)
     prompt_tokens: int | None = None
@@ -192,14 +224,33 @@ def load_reviewer_allowlist(path: Path) -> dict[str, str]:
     return allowlist
 
 
+def _validate_optional_nonneg_int(field_name: str, value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ReviewFormatError(
+            f"'token_usage.{field_name}' must be a non-negative integer, "
+            f"got {type(value).__name__}: {value!r}"
+        )
+    if value < 0:
+        raise ReviewFormatError(
+            f"'token_usage.{field_name}' must be >= 0, got {value!r}"
+        )
+    return value
+
+
 def parse_structured_review_yaml(comment_body: str) -> ParsedCloudReview:
     """Parse and validate a schema v1 YAML review block per DESIGN.md Section 6.2."""
-    match = YAML_FENCE_RE.search(comment_body or "")
-    yaml_text = match.group(1) if match else (comment_body or "").strip()
+    matches = YAML_FENCE_RE.findall(comment_body or "")
+    if len(matches) > 1:
+        raise ReviewFormatError(
+            f"Ambiguous review comment: found {len(matches)} YAML fences, expected at most 1"
+        )
+    yaml_text = matches[0] if len(matches) == 1 else (comment_body or "").strip()
     if not yaml_text:
         raise ReviewFormatError("Empty review comment body")
     try:
-        data = yaml.safe_load(yaml_text)
+        data = yaml.load(yaml_text, Loader=_StrictYAMLReviewLoader)
     except yaml.YAMLError as exc:
         raise ReviewFormatError(f"YAML syntax error: {exc}") from exc
     if not isinstance(data, dict):
@@ -210,6 +261,7 @@ def parse_structured_review_yaml(comment_body: str) -> ParsedCloudReview:
         "target_candidate_id",
         "target_patch_sha256",
         "reviewer_model_id",
+        "review_request_id",
         "decision",
         "confidence",
     )
@@ -230,6 +282,13 @@ def parse_structured_review_yaml(comment_body: str) -> ParsedCloudReview:
     reviewer_model_id = _validate_strict_token_field(
         "reviewer_model_id", data["reviewer_model_id"]
     )
+    review_request_id = _validate_strict_token_field(
+        "review_request_id", data["review_request_id"]
+    ).lower()
+    if not REVIEW_REQUEST_ID_RE.fullmatch(review_request_id):
+        raise ReviewFormatError(
+            f"Field 'review_request_id' must be a 24-character hex token, got {review_request_id!r}"
+        )
 
     decision = _validate_strict_token_field("decision", data["decision"])
     if decision not in VALID_REVIEW_DECISIONS:
@@ -248,7 +307,33 @@ def parse_structured_review_yaml(comment_body: str) -> ParsedCloudReview:
     for item in findings:
         if not isinstance(item, dict):
             raise ReviewFormatError("'findings' items must be mappings")
-        parsed_findings.append(dict(item))
+        sev = _validate_strict_token_field("findings[].severity", item.get("severity")).lower()
+        if sev not in VALID_FINDING_SEVERITIES:
+            raise ReviewFormatError(f"Invalid finding severity: {sev!r}")
+        desc = item.get("description")
+        if not isinstance(desc, str) or not desc.strip():
+            raise ReviewFormatError("Each finding must have a non-empty string 'description'")
+        if "counterexample_or_evidence" in item and item["counterexample_or_evidence"] is not None:
+            ce = item["counterexample_or_evidence"]
+            if not isinstance(ce, str) or not ce.strip():
+                raise ReviewFormatError(
+                    "Finding 'counterexample_or_evidence' must be a non-empty string when present"
+                )
+        normalized_item = dict(item)
+        normalized_item["severity"] = sev
+        parsed_findings.append(normalized_item)
+
+    if decision == "APPROVE":
+        blocking = [
+            f["severity"]
+            for f in parsed_findings
+            if f["severity"] in ("critical", "major")
+        ]
+        if blocking:
+            raise ReviewFormatError(
+                f"Contradictory review: decision 'APPROVE' cannot include "
+                f"critical/major findings ({blocking})"
+            )
 
     unresolved = data.get("unresolved_questions")
     if unresolved is None:
@@ -260,15 +345,10 @@ def parse_structured_review_yaml(comment_body: str) -> ParsedCloudReview:
     if usage is not None and not isinstance(usage, dict):
         raise ReviewFormatError("'token_usage' must be a mapping")
     usage = usage or {}
-    raw_pt = usage.get("prompt_tokens")
-    raw_ct = usage.get("completion_tokens")
-    if isinstance(raw_pt, bool) or isinstance(raw_ct, bool):
-        raise ReviewFormatError("'token_usage' values must be integers")
-    try:
-        prompt_tokens: int | None = int(raw_pt) if raw_pt is not None else None
-        completion_tokens: int | None = int(raw_ct) if raw_ct is not None else None
-    except (TypeError, ValueError) as exc:
-        raise ReviewFormatError(f"Invalid 'token_usage' values: {exc}") from exc
+    prompt_tokens = _validate_optional_nonneg_int("prompt_tokens", usage.get("prompt_tokens"))
+    completion_tokens = _validate_optional_nonneg_int(
+        "completion_tokens", usage.get("completion_tokens")
+    )
     token_avail = (prompt_tokens is not None) or (completion_tokens is not None)
 
     evidence: Any = data.get("evidence")
@@ -282,6 +362,7 @@ def parse_structured_review_yaml(comment_body: str) -> ParsedCloudReview:
         reviewer_model_id=reviewer_model_id,
         decision=decision,
         confidence=confidence,
+        review_request_id=review_request_id,
         findings=parsed_findings,
         unresolved_questions=[str(q) for q in unresolved],
         prompt_tokens=prompt_tokens,
@@ -814,6 +895,24 @@ class CloudReviewClient:
     def is_authorized_reviewer(self, author: str) -> bool:
         return author in self.reviewer_allowlist
 
+    def latest_review_request_id(self, run_id: str, candidate_id: str) -> str | None:
+        """Return the latest POST_REVIEW_REQUEST / POST_FORMAT_REPAIR idem_key for candidate_id."""
+        prefix = f"{candidate_id}:"
+        rows = self.db._conn.execute(
+            """
+            SELECT idem_key, target_ref
+            FROM external_ops
+            WHERE run_id = ?
+              AND logical_op_type IN ('POST_REVIEW_REQUEST', 'POST_FORMAT_REPAIR')
+            ORDER BY created_at DESC, rowid DESC
+            """,
+            (run_id,),
+        ).fetchall()
+        for row in rows:
+            if str(row["target_ref"]).startswith(prefix):
+                return str(row["idem_key"])
+        return None
+
     def _format_expected_reviewer_model_ids(self) -> str:
         if not self.reviewer_allowlist:
             return ""
@@ -1061,6 +1160,7 @@ class CloudReviewClient:
                     f"conforming to `schema_version: \"v1\"`.\n\n"
                     f"- `target_candidate_id`: `{candidate.candidate_id}`\n"
                     f"- `target_patch_sha256`: `{candidate.patch_sha256}`\n"
+                    f"- `review_request_id`: `{idem_key}` (include this exact value as `review_request_id` in your reply YAML)\n"
                     f"{expected_reviewer_line}"
                     f"{commit_lines}\n"
                     f"```diff\n{patch_text}\n```\n"
@@ -1098,6 +1198,7 @@ class CloudReviewClient:
                     f"Please reply with valid `schema_version: \"v1\"` YAML including:\n"
                     f"- `target_candidate_id: \"{candidate.candidate_id}\"`\n"
                     f"- `target_patch_sha256: \"{candidate.patch_sha256}\"`\n"
+                    f"- `review_request_id: \"{idem_key}\"` (include this exact value as `review_request_id` in your reply YAML)\n"
                     f"{expected_reviewer_line}"
                     f"- `decision`: `APPROVE` | `REQUEST_CHANGES` | `REFUTE_HYPOTHESIS`\n"
                 ),
@@ -1121,6 +1222,7 @@ class CloudReviewClient:
         candidate: CandidateRecord,
         comment: RemoteComment,
         wait_time_sec: float = 0.0,
+        expected_review_request_id: str | None = None,
     ) -> ReviewEvaluationOutcome:
         """Parse a reviewer comment, enforce allowlist and strict candidate_id + patch_sha256 binding."""
         expected_model_id = self.reviewer_allowlist.get(comment.author)
@@ -1179,12 +1281,16 @@ class CloudReviewClient:
                 is_model_mismatch=True,
             )
 
-        # Strict candidate_id + patch SHA-256 verification (DESIGN.md 6.2, AT-11, CG-04)
+        # Strict candidate_id + patch SHA-256 + review_request_id verification (DESIGN.md 6.2, AT-11, CG-04)
         is_candidate_valid = parsed.target_candidate_id == candidate.candidate_id
         is_patch_hash_valid = (
             parsed.target_patch_sha256 == candidate.patch_sha256.lower()
         )
-        is_hash_valid = is_candidate_valid and is_patch_hash_valid
+        is_request_id_valid = (
+            expected_review_request_id is None
+            or parsed.review_request_id == expected_review_request_id.lower()
+        )
+        is_hash_valid = is_candidate_valid and is_patch_hash_valid and is_request_id_valid
 
         record = CloudReviewRecord(
             review_id=review_id,
@@ -1212,6 +1318,10 @@ class CloudReviewClient:
             if not is_patch_hash_valid:
                 mismatch_parts.append(
                     f"reviewed {parsed.target_patch_sha256[:12]} != current {candidate.patch_sha256[:12]}"
+                )
+            if not is_request_id_valid:
+                mismatch_parts.append(
+                    f"review_request_id {parsed.review_request_id} != expected {expected_review_request_id}"
                 )
             mismatch_detail = "; ".join(mismatch_parts)
             self.db.update_candidate_disposition(

@@ -27,7 +27,7 @@ from orchestrator.config import load_experiment_freeze
 from orchestrator.db import SwarmDB, utc_now_iso
 from orchestrator.execution_backend import LocalSubprocessBackend
 from orchestrator.gate1_runner import Gate1Runner
-from orchestrator.idempotency import embed_idem_marker
+from orchestrator.idempotency import compute_idem_key, embed_idem_marker
 from orchestrator.llm_client import GenerationRequest, GenerationResponse, MockLLMClient
 from orchestrator.models import (
     AgentVerdict,
@@ -97,11 +97,15 @@ def _make_base_snapshot(base_dir: Path, task_id: str) -> tuple[Path, Path, Path]
     return snaps, spec_path, profile_path
 
 
+DEFAULT_TEST_REVIEW_REQUEST_ID = "a" * 24
+
+
 def _make_review_yaml(
     *,
     candidate_id: str,
     patch_sha: str,
     reviewer_model_id: str = "claude-reviewer",
+    review_request_id: str = DEFAULT_TEST_REVIEW_REQUEST_ID,
     decision: str = "APPROVE",
     confidence: str = "high",
     evidence: Any = None,
@@ -113,6 +117,7 @@ def _make_review_yaml(
         "target_candidate_id": candidate_id,
         "target_patch_sha256": patch_sha,
         "reviewer_model_id": reviewer_model_id,
+        "review_request_id": review_request_id,
         "decision": decision,
         "confidence": confidence,
         "findings": findings if findings is not None else [],
@@ -389,6 +394,11 @@ class TestGate2ReceivePath(unittest.TestCase):
                         candidate_id=cand.candidate_id,
                         patch_sha=cand.patch_sha256,
                         reviewer_model_id="claude-reviewer",
+                        review_request_id=compute_idem_key(
+                            "run-a",
+                            "POST_REVIEW_REQUEST",
+                            f"{cand.candidate_id}:{cand.patch_sha256[:12]}:iter-1",
+                        ),
                         decision="APPROVE",
                     ),
                 )
@@ -421,6 +431,11 @@ class TestGate2ReceivePath(unittest.TestCase):
                         candidate_id=cand.candidate_id,
                         patch_sha=cand.patch_sha256,
                         reviewer_model_id="gemini-task-agent",
+                        review_request_id=compute_idem_key(
+                            "run-b",
+                            "POST_REVIEW_REQUEST",
+                            f"{cand.candidate_id}:{cand.patch_sha256[:12]}:iter-1",
+                        ),
                         decision="APPROVE",
                     ),
                 )
@@ -455,6 +470,11 @@ class TestGate2ReceivePath(unittest.TestCase):
                         candidate_id=cand.candidate_id,
                         patch_sha=cand.patch_sha256,
                         reviewer_model_id="claude-reviewer",
+                        review_request_id=compute_idem_key(
+                            "run-c",
+                            "POST_FORMAT_REPAIR",
+                            f"{cand.candidate_id}:{cand.patch_sha256[:12]}:repair-1",
+                        ),
                         decision="APPROVE",
                     ),
                 )
@@ -485,6 +505,7 @@ class TestGate2ReceivePath(unittest.TestCase):
             if req_count <= state1["injected_for_requests"]:
                 return
             # Keep posting APPROVE targeting an older candidate_id until stale retries exhaust
+            reason = "iter-1" if req_count == 1 else f"stale-hash-rereview-{req_count - 1}"
             gh.add_comment(
                 pr_id,
                 "claude-reviewer-bot",
@@ -492,6 +513,11 @@ class TestGate2ReceivePath(unittest.TestCase):
                     candidate_id="cand-old-iter0-s1",
                     patch_sha=cand.patch_sha256,
                     reviewer_model_id="claude-reviewer",
+                    review_request_id=compute_idem_key(
+                        "run-d1",
+                        "POST_REVIEW_REQUEST",
+                        f"{cand.candidate_id}:{cand.patch_sha256[:12]}:{reason}",
+                    ),
                     decision="APPROVE",
                 ),
             )
@@ -519,6 +545,7 @@ class TestGate2ReceivePath(unittest.TestCase):
             req_count = gh.review_request_count()
             if req_count <= state2["injected_for_requests"]:
                 return
+            reason = "iter-1" if req_count == 1 else f"stale-hash-rereview-{req_count - 1}"
             gh.add_comment(
                 pr_id,
                 "claude-reviewer-bot",
@@ -526,6 +553,11 @@ class TestGate2ReceivePath(unittest.TestCase):
                     candidate_id=cand.candidate_id,
                     patch_sha="0" * 64,
                     reviewer_model_id="claude-reviewer",
+                    review_request_id=compute_idem_key(
+                        "run-d2",
+                        "POST_REVIEW_REQUEST",
+                        f"{cand.candidate_id}:{cand.patch_sha256[:12]}:{reason}",
+                    ),
                     decision="APPROVE",
                 ),
             )
@@ -559,6 +591,11 @@ class TestGate2ReceivePath(unittest.TestCase):
                         candidate_id=cand.candidate_id,
                         patch_sha=cand.patch_sha256,
                         reviewer_model_id="claude-reviewer",
+                        review_request_id=compute_idem_key(
+                            "run-e",
+                            "POST_REVIEW_REQUEST",
+                            f"{cand.candidate_id}:{cand.patch_sha256[:12]}:iter-1",
+                        ),
                         decision="APPROVE",
                     ),
                 )
@@ -572,6 +609,11 @@ class TestGate2ReceivePath(unittest.TestCase):
                         candidate_id=cand.candidate_id,
                         patch_sha=cand.patch_sha256,
                         reviewer_model_id="spoofed-model",
+                        review_request_id=compute_idem_key(
+                            "run-e",
+                            "POST_REVIEW_REQUEST",
+                            f"{cand.candidate_id}:{cand.patch_sha256[:12]}:iter-1",
+                        ),
                         decision="APPROVE",
                     ),
                 )
@@ -585,6 +627,11 @@ class TestGate2ReceivePath(unittest.TestCase):
                         candidate_id=cand.candidate_id,
                         patch_sha=cand.patch_sha256,
                         reviewer_model_id="claude-reviewer",
+                        review_request_id=compute_idem_key(
+                            "run-e",
+                            "POST_FORMAT_REPAIR",
+                            f"{cand.candidate_id}:{cand.patch_sha256[:12]}:repair-1",
+                        ),
                         decision="APPROVE",
                     ),
                 )
@@ -626,6 +673,11 @@ class TestGate2ReceivePath(unittest.TestCase):
                         candidate_id=cand.candidate_id,
                         patch_sha=cand.patch_sha256,
                         reviewer_model_id="claude-reviewer",
+                        review_request_id=compute_idem_key(
+                            "run-f",
+                            "POST_REVIEW_REQUEST",
+                            f"{cand.candidate_id}:{cand.patch_sha256[:12]}:iter-1",
+                        ),
                         decision="APPROVE",
                     ),
                 )
@@ -658,6 +710,11 @@ class TestGate2ReceivePath(unittest.TestCase):
                         candidate_id=cand.candidate_id,
                         patch_sha=cand.patch_sha256,
                         reviewer_model_id="claude-reviewer",
+                        review_request_id=compute_idem_key(
+                            "run-refute",
+                            "POST_REVIEW_REQUEST",
+                            f"{cand.candidate_id}:{cand.patch_sha256[:12]}:iter-1",
+                        ),
                         decision="REFUTE_HYPOTHESIS",
                         evidence="   ",
                     ),
@@ -672,6 +729,11 @@ class TestGate2ReceivePath(unittest.TestCase):
                         candidate_id=cand.candidate_id,
                         patch_sha=cand.patch_sha256,
                         reviewer_model_id="claude-reviewer",
+                        review_request_id=compute_idem_key(
+                            "run-refute",
+                            "POST_FORMAT_REPAIR",
+                            f"{cand.candidate_id}:{cand.patch_sha256[:12]}:repair-1",
+                        ),
                         decision="REFUTE_HYPOTHESIS",
                         evidence="Counterexample: input X=-1 violates invariant Y in Solver.cs:12",
                     ),
@@ -700,6 +762,7 @@ class TestGate2ReceivePath(unittest.TestCase):
             "target_candidate_id": "cand-1",
             "target_patch_sha256": "a" * 64,
             "reviewer_model_id": "claude-reviewer",
+            "review_request_id": DEFAULT_TEST_REVIEW_REQUEST_ID,
             "decision": "APPROVE",
             "confidence": "high",
         }
@@ -822,6 +885,11 @@ class TestGate2ReceivePath(unittest.TestCase):
                     candidate_id=cand.candidate_id,
                     patch_sha=cand.patch_sha256,
                     reviewer_model_id="claude-reviewe",  # 1-char mismatch
+                    review_request_id=compute_idem_key(
+                        "run-adv3-sm",
+                        "POST_REVIEW_REQUEST",
+                        f"{cand.candidate_id}:{cand.patch_sha256[:12]}:iter-1",
+                    ),
                     decision="APPROVE",
                     token_usage={"prompt_tokens": 999, "completion_tokens": 888},
                 )
@@ -836,6 +904,11 @@ class TestGate2ReceivePath(unittest.TestCase):
                         candidate_id=cand.candidate_id,
                         patch_sha=cand.patch_sha256,
                         reviewer_model_id="claude-reviewer",
+                        review_request_id=compute_idem_key(
+                            "run-adv3-sm",
+                            "POST_FORMAT_REPAIR",
+                            f"{cand.candidate_id}:{cand.patch_sha256[:12]}:repair-1",
+                        ),
                         decision="APPROVE",
                         token_usage={"prompt_tokens": 120, "completion_tokens": 30},
                     ),
@@ -891,6 +964,11 @@ class TestGate2ReceivePath(unittest.TestCase):
                         candidate_id=cand.candidate_id,
                         patch_sha=cand.patch_sha256,
                         reviewer_model_id="claude-reviewer",
+                        review_request_id=compute_idem_key(
+                            "run-adv3-req",
+                            "POST_REVIEW_REQUEST",
+                            f"{cand.candidate_id}:{cand.patch_sha256[:12]}:iter-1",
+                        ),
                         decision="APPROVE",
                     ),
                 )
@@ -1078,6 +1156,11 @@ class TestGate2ReceivePath(unittest.TestCase):
                         candidate_id=cand.candidate_id,
                         patch_sha=cand.patch_sha256,
                         reviewer_model_id="claude-reviewer",
+                        review_request_id=compute_idem_key(
+                            run_id,
+                            "POST_FORMAT_REPAIR",
+                            f"{cand.candidate_id}:{cand.patch_sha256[:12]}:repair-1",
+                        ),
                         decision="APPROVE",
                     ),
                 )
@@ -1200,6 +1283,11 @@ class TestGate2ReceivePath(unittest.TestCase):
                         candidate_id=cand.candidate_id,
                         patch_sha=cand.patch_sha256,
                         reviewer_model_id="claude-reviewer",
+                        review_request_id=compute_idem_key(
+                            run_id,
+                            "POST_REVIEW_REQUEST",
+                            f"{cand.candidate_id}:{cand.patch_sha256[:12]}:stale-hash-rereview-1",
+                        ),
                         decision="APPROVE",
                     ),
                 )

@@ -23,6 +23,7 @@ from orchestrator.config import ProductionInterferenceError, load_experiment_fre
 from orchestrator.db import SwarmDB, utc_now_iso
 from orchestrator.execution_backend import LocalSubprocessBackend
 from orchestrator.gate1_runner import Gate1Runner
+from orchestrator.idempotency import compute_idem_key
 from orchestrator.llm_client import (
     GenerationRequest,
     GenerationResponse,
@@ -106,12 +107,16 @@ def _create_snapshot_fixture(
     return snaps, spec_path, profile_path
 
 
+DEFAULT_TEST_REVIEW_REQUEST_ID = "a" * 24
+
+
 def _make_review_yaml(
     candidate_id: str,
     patch_sha: str,
     decision: str,
     *,
     description: str = "Looks good",
+    review_request_id: str = DEFAULT_TEST_REVIEW_REQUEST_ID,
 ) -> str:
     return (
         "```yaml\n"
@@ -119,6 +124,7 @@ def _make_review_yaml(
         f'target_candidate_id: "{candidate_id}"\n'
         f'target_patch_sha256: "{patch_sha}"\n'
         'reviewer_model_id: "gemini-task-agent"\n'
+        f'review_request_id: "{review_request_id}"\n'
         f'decision: "{decision}"\n'
         'confidence: "high"\n'
         "findings:\n"
@@ -127,7 +133,6 @@ def _make_review_yaml(
         "    line: 1\n"
         '    category: "correctness"\n'
         f'    description: "{description}"\n'
-        '    counterexample_or_evidence: ""\n'
         "unresolved_questions: []\n"
         "token_usage:\n"
         "  prompt_tokens: 400\n"
@@ -591,6 +596,11 @@ class TestCG01GenerationAndPRPath(unittest.TestCase):
         ) -> list[RemoteComment]:
             rev_seq["n"] += 1
             decision = "REQUEST_CHANGES" if cand.iteration_no == 1 else "APPROVE"
+            req_id = compute_idem_key(
+                run_id,
+                "POST_REVIEW_REQUEST",
+                f"{cand.candidate_id}:{cand.patch_sha256[:12]}:iter-{cand.iteration_no}",
+            )
             return [
                 RemoteComment(
                     comment_id=f"p2-rev-{rev_seq['n']}",
@@ -600,6 +610,7 @@ class TestCG01GenerationAndPRPath(unittest.TestCase):
                         cand.patch_sha256,
                         decision,
                         description="Please polish V1" if decision == "REQUEST_CHANGES" else "Approved",
+                        review_request_id=req_id,
                     ),
                     created_at=utc_now_iso(),
                 )
@@ -687,6 +698,11 @@ class TestCG01GenerationAndPRPath(unittest.TestCase):
             run_id: str, pr_id: str, cand: CandidateRecord
         ) -> list[RemoteComment]:
             decision = "REQUEST_CHANGES" if cand.iteration_no == 1 else "APPROVE"
+            req_id = compute_idem_key(
+                run_id,
+                "POST_REVIEW_REQUEST",
+                f"{cand.candidate_id}:{cand.patch_sha256[:12]}:iter-{cand.iteration_no}",
+            )
             fake_gh.inject_reviewer_comment(
                 pr_id,
                 "gemini-task-agent",
@@ -695,6 +711,7 @@ class TestCG01GenerationAndPRPath(unittest.TestCase):
                     cand.patch_sha256,
                     decision,
                     description="Refine iter 1" if decision == "REQUEST_CHANGES" else "LGTM",
+                    review_request_id=req_id,
                 ),
             )
             return []
@@ -835,11 +852,21 @@ class TestCG01GenerationAndPRPath(unittest.TestCase):
         ) -> list[RemoteComment]:
             rev_count["n"] += 1
             decision = "REQUEST_CHANGES" if cand.iteration_no == 1 else "APPROVE"
+            req_id = compute_idem_key(
+                run_id,
+                "POST_REVIEW_REQUEST",
+                f"{cand.candidate_id}:{cand.patch_sha256[:12]}:iter-{cand.iteration_no}",
+            )
             return [
                 RemoteComment(
                     comment_id=f"mock-cg01-{rev_count['n']}",
                     author="gemini-task-agent",
-                    body=_make_review_yaml(cand.candidate_id, cand.patch_sha256, decision),
+                    body=_make_review_yaml(
+                        cand.candidate_id,
+                        cand.patch_sha256,
+                        decision,
+                        review_request_id=req_id,
+                    ),
                     created_at=utc_now_iso(),
                 )
             ]

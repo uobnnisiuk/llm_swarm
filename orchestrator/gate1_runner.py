@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -48,6 +49,7 @@ class Gate1Result:
     step_logs: list[dict[str, Any]] = field(default_factory=list)
     memory_measurement_status: str = "unmeasured"
     termination_category: str = "normal"
+    non_reproduced_paths: list[str] = field(default_factory=list)
 
 
 def resolve_trusted_base_sha(workdir: Path, base_sha: str | None = None) -> str:
@@ -253,6 +255,39 @@ def extract_candidate_patch(
     return patch_text, patch_sha256
 
 
+def build_clean_tree(
+    workdir: Path,
+    base_sha: str | None,
+    patch_text: str,
+    dest_dir: Path,
+) -> Path:
+    """Reconstruct a clean git worktree at base_sha and apply patch_text if non-empty."""
+    workdir = Path(workdir)
+    dest_dir = Path(dest_dir)
+    base_ref = resolve_trusted_base_sha(workdir, base_sha)
+    subprocess.run(
+        ["git", "clone", "--no-hardlinks", str(workdir), str(dest_dir)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(dest_dir), "checkout", "--detach", base_ref],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    if patch_text:
+        subprocess.run(
+            ["git", "-C", str(dest_dir), "apply", "--whitespace=nowarn", "-"],
+            input=patch_text,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    return dest_dir
+
+
 def compute_error_hash(step_name: str, exit_code: int, stderr: str, stdout: str) -> str:
     """Compute stable error fingerprint for consecutive identical error detection."""
     tail = (stderr or stdout or "").strip().splitlines()[-10:]
@@ -297,6 +332,7 @@ class Gate1Runner:
         run_budget_sec: float | None = None,
         base_sha: str | None = None,
     ) -> Gate1Result:
+        workdir = Path(workdir)
         # 1. Fail-Fast protected path check BEFORE any build/test command runs
         violation = check_protected_paths(
             workdir, self.protected_paths_file, base_sha=base_sha
@@ -443,167 +479,217 @@ class Gate1Runner:
                 termination_category="non_zero_exit",
             )
 
-        pre_state = snapshot_workdir_state(workdir)
-
-        total_duration = 0.0
-        peak_rss: float | None = None
-        measurement_status = "unmeasured"
-        step_logs: list[dict[str, Any]] = []
-
-        now_start = time.monotonic()
-        if run_deadline_monotonic is not None:
-            effective_deadline: float | None = run_deadline_monotonic
-        elif run_budget_sec is not None:
-            effective_deadline = now_start + run_budget_sec
-        else:
-            effective_deadline = None
-        initial_budget_remaining: float | None = (
-            max(0.0, effective_deadline - now_start)
-            if effective_deadline is not None
-            else None
-        )
-
-        def _remaining_budget_sec() -> float | None:
-            if effective_deadline is None:
-                return None
-            wall_rem = effective_deadline - time.monotonic()
-            if initial_budget_remaining is not None:
-                dur_rem = initial_budget_remaining - total_duration
-                return min(wall_rem, dur_rem)
-            return wall_rem
-
-        def _budget_exceeded_result(failed_step: str, phase: str) -> Gate1Result:
-            msg = (
-                f"[GATE1_FAIL:RUN_BUDGET_EXCEEDED] "
-                f"Run wall-clock budget exceeded {phase} step '{failed_step}'"
-            )
-            return Gate1Result(
-                passed=False,
-                exit_code=124,
-                duration_sec=round(total_duration, 4),
-                peak_rss_mib=round(peak_rss, 2) if peak_rss is not None else None,
-                timed_out=True,
-                failed_step=failed_step,
-                error_hash=compute_error_hash(failed_step, 124, msg, ""),
-                error_summary=msg,
-                step_logs=step_logs,
-                memory_measurement_status=measurement_status,
-                termination_category="timeout",
-            )
-
         try:
-            for step in steps:
-                name = str(step["name"])
-                cmd = str(step["command"])
-
-                rem_before = _remaining_budget_sec()
-                if rem_before is not None and rem_before <= 0:
-                    return _budget_exceeded_result(name, "before")
-
-                if rem_before is not None and step_timeout_sec is not None:
-                    effective_timeout: float | None = min(rem_before, step_timeout_sec)
-                elif rem_before is not None:
-                    effective_timeout = rem_before
-                else:
-                    effective_timeout = step_timeout_sec
-
-                step_env = dict(base_env)
-                for k, v in (step.get("env") or {}).items():
-                    step_env[str(k)] = str(v)
-
-                res: CommandResult = self.backend.run_command(
-                    workdir=workdir,
-                    command=cmd,
-                    env=step_env,
-                    timeout_sec=effective_timeout,
-                    memory_limit_gib=mem_gib,
-                    network=network,
-                    nuget_cache_dir=self.nuget_cache_dir,
-                )
-                total_duration += res.duration_sec
-                if res.peak_rss_mib is not None:
-                    peak_rss = (
-                        res.peak_rss_mib
-                        if peak_rss is None
-                        else max(peak_rss, res.peak_rss_mib)
-                    )
-                    measurement_status = res.memory_measurement_status
-                step_logs.append(
-                    {
-                        "name": name,
-                        "command": cmd,
-                        "exit_code": res.exit_code,
-                        "duration_sec": res.duration_sec,
-                        "peak_rss_mib": res.peak_rss_mib,
-                        "memory_measurement_status": res.memory_measurement_status,
-                        "oom_killed": res.oom_killed,
-                        "oom_kill_count": res.oom_kill_count,
-                        "termination_category": res.termination_category,
-                        "container_id": res.container_id,
-                        "container_cleanup_ok": res.container_cleanup_ok,
-                        "container_cleanup_detail": res.container_cleanup_detail,
-                        "stdout_tail": res.stdout[-2000:],
-                        "stderr_tail": res.stderr[-2000:],
-                    }
-                )
-                if res.exit_code != 0:
-                    err_hash = compute_error_hash(name, res.exit_code, res.stderr, res.stdout)
-                    return Gate1Result(
-                        passed=False,
-                        exit_code=res.exit_code,
-                        duration_sec=round(total_duration, 4),
-                        peak_rss_mib=round(peak_rss, 2) if peak_rss is not None else None,
-                        oom_killed=res.oom_killed,
-                        timed_out=(res.exit_code == 124),
-                        failed_step=name,
-                        error_hash=err_hash,
-                        error_summary=(res.stderr or res.stdout or f"step {name} failed")[-1000:],
-                        step_logs=step_logs,
-                        memory_measurement_status=measurement_status,
-                        termination_category=res.termination_category,
-                    )
-
-                rem_after = _remaining_budget_sec()
-                if rem_after is not None and rem_after < 0:
-                    return _budget_exceeded_result(name, "after")
-        finally:
-            for rel_cleanup in profile.get("cleanup_after_run") or []:
-                target = (workdir / str(rel_cleanup)).resolve()
-                if workdir.resolve() in target.parents and target.exists():
-                    shutil.rmtree(target, ignore_errors=True)
-
-        post_state = snapshot_workdir_state(workdir)
-        changed_paths = diff_workdir_states(pre_state, post_state)
-        if changed_paths:
+            patch_text, _patch_sha256 = extract_candidate_patch(
+                workdir, base_sha=base_sha
+            )
+            candidate_state = snapshot_workdir_state(workdir)
+        except (ValueError, subprocess.CalledProcessError, OSError) as exc:
             msg = (
-                "[GATE1_FAIL:WORKDIR_STATE_MISMATCH] "
-                f"workdir changed during Gate 1 execution: {','.join(changed_paths[:20])}"
+                "[GATE1_FAIL:CLEAN_TREE_BUILD_FAILED] "
+                f"Failed to extract candidate patch or snapshot workdir: {exc}"
             )
             return Gate1Result(
                 passed=False,
-                exit_code=WORKDIR_MISMATCH_EXIT_CODE,
-                duration_sec=round(total_duration, 4),
-                peak_rss_mib=round(peak_rss, 2) if peak_rss is not None else None,
-                failed_step="workdir_consistency_check",
-                error_hash=compute_error_hash(
-                    "workdir_consistency_check", WORKDIR_MISMATCH_EXIT_CODE, msg, ""
-                ),
+                exit_code=2,
+                duration_sec=0.0,
+                peak_rss_mib=None,
+                failed_step="clean_tree_build",
+                error_hash=compute_error_hash("clean_tree_build", 2, msg, ""),
                 error_summary=msg,
-                step_logs=step_logs,
-                memory_measurement_status=measurement_status,
                 termination_category="non_zero_exit",
             )
 
-        rem_final = _remaining_budget_sec()
-        if rem_final is not None and rem_final < 0:
-            return _budget_exceeded_result("run_budget_check", "after")
+        with tempfile.TemporaryDirectory(prefix="swarm_gate1_clean_") as clean_tmp:
+            clean_dir = Path(clean_tmp) / "repo"
+            try:
+                build_clean_tree(workdir, base_sha, patch_text, clean_dir)
+                pre_state = snapshot_workdir_state(clean_dir)
+            except (ValueError, subprocess.CalledProcessError, OSError) as exc:
+                msg = (
+                    "[GATE1_FAIL:CLEAN_TREE_BUILD_FAILED] "
+                    f"Failed to build clean tree from base + patch: {exc}"
+                )
+                return Gate1Result(
+                    passed=False,
+                    exit_code=2,
+                    duration_sec=0.0,
+                    peak_rss_mib=None,
+                    failed_step="clean_tree_build",
+                    error_hash=compute_error_hash("clean_tree_build", 2, msg, ""),
+                    error_summary=msg,
+                    termination_category="non_zero_exit",
+                )
 
-        return Gate1Result(
-            passed=True,
-            exit_code=0,
-            duration_sec=round(total_duration, 4),
-            peak_rss_mib=round(peak_rss, 2) if peak_rss is not None else None,
-            step_logs=step_logs,
-            memory_measurement_status=measurement_status,
-            termination_category="normal",
-        )
+            non_reproduced_paths = [
+                p
+                for p in diff_workdir_states(candidate_state, pre_state)
+                if not (p.startswith("__") and p.endswith("__"))
+            ]
+
+            total_duration = 0.0
+            peak_rss: float | None = None
+            measurement_status = "unmeasured"
+            step_logs: list[dict[str, Any]] = []
+
+            now_start = time.monotonic()
+            if run_deadline_monotonic is not None:
+                effective_deadline: float | None = run_deadline_monotonic
+            elif run_budget_sec is not None:
+                effective_deadline = now_start + run_budget_sec
+            else:
+                effective_deadline = None
+            initial_budget_remaining: float | None = (
+                max(0.0, effective_deadline - now_start)
+                if effective_deadline is not None
+                else None
+            )
+
+            def _remaining_budget_sec() -> float | None:
+                if effective_deadline is None:
+                    return None
+                wall_rem = effective_deadline - time.monotonic()
+                if initial_budget_remaining is not None:
+                    dur_rem = initial_budget_remaining - total_duration
+                    return min(wall_rem, dur_rem)
+                return wall_rem
+
+            def _budget_exceeded_result(failed_step: str, phase: str) -> Gate1Result:
+                msg = (
+                    f"[GATE1_FAIL:RUN_BUDGET_EXCEEDED] "
+                    f"Run wall-clock budget exceeded {phase} step '{failed_step}'"
+                )
+                return Gate1Result(
+                    passed=False,
+                    exit_code=124,
+                    duration_sec=round(total_duration, 4),
+                    peak_rss_mib=round(peak_rss, 2) if peak_rss is not None else None,
+                    timed_out=True,
+                    failed_step=failed_step,
+                    error_hash=compute_error_hash(failed_step, 124, msg, ""),
+                    error_summary=msg,
+                    step_logs=step_logs,
+                    memory_measurement_status=measurement_status,
+                    termination_category="timeout",
+                    non_reproduced_paths=non_reproduced_paths,
+                )
+
+            try:
+                for step in steps:
+                    name = str(step["name"])
+                    cmd = str(step["command"])
+
+                    rem_before = _remaining_budget_sec()
+                    if rem_before is not None and rem_before <= 0:
+                        return _budget_exceeded_result(name, "before")
+
+                    if rem_before is not None and step_timeout_sec is not None:
+                        effective_timeout: float | None = min(rem_before, step_timeout_sec)
+                    elif rem_before is not None:
+                        effective_timeout = rem_before
+                    else:
+                        effective_timeout = step_timeout_sec
+
+                    step_env = dict(base_env)
+                    for k, v in (step.get("env") or {}).items():
+                        step_env[str(k)] = str(v)
+
+                    res: CommandResult = self.backend.run_command(
+                        workdir=clean_dir,
+                        command=cmd,
+                        env=step_env,
+                        timeout_sec=effective_timeout,
+                        memory_limit_gib=mem_gib,
+                        network=network,
+                        nuget_cache_dir=self.nuget_cache_dir,
+                    )
+                    total_duration += res.duration_sec
+                    if res.peak_rss_mib is not None:
+                        peak_rss = (
+                            res.peak_rss_mib
+                            if peak_rss is None
+                            else max(peak_rss, res.peak_rss_mib)
+                        )
+                        measurement_status = res.memory_measurement_status
+                    step_logs.append(
+                        {
+                            "name": name,
+                            "command": cmd,
+                            "exit_code": res.exit_code,
+                            "duration_sec": res.duration_sec,
+                            "peak_rss_mib": res.peak_rss_mib,
+                            "memory_measurement_status": res.memory_measurement_status,
+                            "oom_killed": res.oom_killed,
+                            "oom_kill_count": res.oom_kill_count,
+                            "termination_category": res.termination_category,
+                            "container_id": res.container_id,
+                            "container_cleanup_ok": res.container_cleanup_ok,
+                            "container_cleanup_detail": res.container_cleanup_detail,
+                            "stdout_tail": res.stdout[-2000:],
+                            "stderr_tail": res.stderr[-2000:],
+                        }
+                    )
+                    if res.exit_code != 0:
+                        err_hash = compute_error_hash(name, res.exit_code, res.stderr, res.stdout)
+                        return Gate1Result(
+                            passed=False,
+                            exit_code=res.exit_code,
+                            duration_sec=round(total_duration, 4),
+                            peak_rss_mib=round(peak_rss, 2) if peak_rss is not None else None,
+                            oom_killed=res.oom_killed,
+                            timed_out=(res.exit_code == 124),
+                            failed_step=name,
+                            error_hash=err_hash,
+                            error_summary=(res.stderr or res.stdout or f"step {name} failed")[-1000:],
+                            step_logs=step_logs,
+                            memory_measurement_status=measurement_status,
+                            termination_category=res.termination_category,
+                            non_reproduced_paths=non_reproduced_paths,
+                        )
+
+                    rem_after = _remaining_budget_sec()
+                    if rem_after is not None and rem_after < 0:
+                        return _budget_exceeded_result(name, "after")
+            finally:
+                for rel_cleanup in profile.get("cleanup_after_run") or []:
+                    target = (clean_dir / str(rel_cleanup)).resolve()
+                    if clean_dir.resolve() in target.parents and target.exists():
+                        shutil.rmtree(target, ignore_errors=True)
+
+            post_state = snapshot_workdir_state(clean_dir)
+            changed_paths = diff_workdir_states(pre_state, post_state)
+            if changed_paths:
+                msg = (
+                    "[GATE1_FAIL:WORKDIR_STATE_MISMATCH] "
+                    f"workdir changed during Gate 1 execution: {','.join(changed_paths[:20])}"
+                )
+                return Gate1Result(
+                    passed=False,
+                    exit_code=WORKDIR_MISMATCH_EXIT_CODE,
+                    duration_sec=round(total_duration, 4),
+                    peak_rss_mib=round(peak_rss, 2) if peak_rss is not None else None,
+                    failed_step="workdir_consistency_check",
+                    error_hash=compute_error_hash(
+                        "workdir_consistency_check", WORKDIR_MISMATCH_EXIT_CODE, msg, ""
+                    ),
+                    error_summary=msg,
+                    step_logs=step_logs,
+                    memory_measurement_status=measurement_status,
+                    termination_category="non_zero_exit",
+                    non_reproduced_paths=non_reproduced_paths,
+                )
+
+            rem_final = _remaining_budget_sec()
+            if rem_final is not None and rem_final < 0:
+                return _budget_exceeded_result("run_budget_check", "after")
+
+            return Gate1Result(
+                passed=True,
+                exit_code=0,
+                duration_sec=round(total_duration, 4),
+                peak_rss_mib=round(peak_rss, 2) if peak_rss is not None else None,
+                step_logs=step_logs,
+                memory_measurement_status=measurement_status,
+                termination_category="normal",
+                non_reproduced_paths=non_reproduced_paths,
+            )

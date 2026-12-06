@@ -61,13 +61,23 @@ FREEZE_YAML = REPO_ROOT / "config" / "experiment_freeze.yaml"
 NODE_PATHS_YAML = REPO_ROOT / "config" / "node_paths.yaml"
 
 
-def _make_review_yaml(candidate_id: str, patch_sha: str, decision: str = "APPROVE") -> str:
+DEFAULT_TEST_REVIEW_REQUEST_ID = "a" * 24
+
+
+def _make_review_yaml(
+    candidate_id: str,
+    patch_sha: str,
+    decision: str = "APPROVE",
+    *,
+    review_request_id: str = DEFAULT_TEST_REVIEW_REQUEST_ID,
+) -> str:
     return (
         "```yaml\n"
         'schema_version: "v1"\n'
         f'target_candidate_id: "{candidate_id}"\n'
         f'target_patch_sha256: "{patch_sha}"\n'
         'reviewer_model_id: "gemini-task-agent"\n'
+        f'review_request_id: "{review_request_id}"\n'
         f'decision: "{decision}"\n'
         'confidence: "high"\n'
         "findings: []\n"
@@ -336,11 +346,21 @@ class TestCG07ReconcileAndFaultInjection(unittest.TestCase):
         def _approve_hook(
             rid: str, pr_id: str, cand: CandidateRecord
         ) -> list[RemoteComment]:
+            req_id = compute_idem_key(
+                rid,
+                "POST_REVIEW_REQUEST",
+                f"{cand.candidate_id}:{cand.patch_sha256[:12]}:iter-{cand.iteration_no}",
+            )
             return [
                 RemoteComment(
                     comment_id="rev-approve-1",
                     author="gemini-task-agent",
-                    body=_make_review_yaml(cand.candidate_id, cand.patch_sha256, "APPROVE"),
+                    body=_make_review_yaml(
+                        cand.candidate_id,
+                        cand.patch_sha256,
+                        "APPROVE",
+                        review_request_id=req_id,
+                    ),
                     created_at=utc_now_iso(),
                 )
             ]
@@ -431,11 +451,21 @@ class TestCG07ReconcileAndFaultInjection(unittest.TestCase):
         def _approve_hook(
             rid: str, pr_id: str, cand: CandidateRecord
         ) -> list[RemoteComment]:
+            req_id = compute_idem_key(
+                rid,
+                "POST_REVIEW_REQUEST",
+                f"{cand.candidate_id}:{cand.patch_sha256[:12]}:iter-{cand.iteration_no}",
+            )
             return [
                 RemoteComment(
                     comment_id="rev-approve-ext-1",
                     author="gemini-task-agent",
-                    body=_make_review_yaml(cand.candidate_id, cand.patch_sha256, "APPROVE"),
+                    body=_make_review_yaml(
+                        cand.candidate_id,
+                        cand.patch_sha256,
+                        "APPROVE",
+                        review_request_id=req_id,
+                    ),
                     created_at=utc_now_iso(),
                 )
             ]
@@ -494,11 +524,21 @@ class TestCG07ReconcileAndFaultInjection(unittest.TestCase):
         def _approve_hook(
             rid: str, pr_id: str, cand: CandidateRecord
         ) -> list[RemoteComment]:
+            req_id = compute_idem_key(
+                rid,
+                "POST_REVIEW_REQUEST",
+                f"{cand.candidate_id}:{cand.patch_sha256[:12]}:iter-{cand.iteration_no}",
+            )
             return [
                 RemoteComment(
                     comment_id="rev-approve-pr-1",
                     author="gemini-task-agent",
-                    body=_make_review_yaml(cand.candidate_id, cand.patch_sha256, "APPROVE"),
+                    body=_make_review_yaml(
+                        cand.candidate_id,
+                        cand.patch_sha256,
+                        "APPROVE",
+                        review_request_id=req_id,
+                    ),
                     created_at=utc_now_iso(),
                 )
             ]
@@ -558,11 +598,21 @@ class TestCG07ReconcileAndFaultInjection(unittest.TestCase):
         def _approve_hook(
             rid: str, pr_id: str, cand: CandidateRecord
         ) -> list[RemoteComment]:
+            req_id = compute_idem_key(
+                rid,
+                "POST_REVIEW_REQUEST",
+                f"{cand.candidate_id}:{cand.patch_sha256[:12]}:iter-{cand.iteration_no}",
+            )
             return [
                 RemoteComment(
                     comment_id="rev-g4-1",
                     author="gemini-task-agent",
-                    body=_make_review_yaml(cand.candidate_id, cand.patch_sha256, "APPROVE"),
+                    body=_make_review_yaml(
+                        cand.candidate_id,
+                        cand.patch_sha256,
+                        "APPROVE",
+                        review_request_id=req_id,
+                    ),
                     created_at=utc_now_iso(),
                 )
             ]

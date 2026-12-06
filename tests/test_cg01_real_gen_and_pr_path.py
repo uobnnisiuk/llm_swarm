@@ -23,6 +23,7 @@ from orchestrator.config import ProductionInterferenceError, load_experiment_fre
 from orchestrator.db import SwarmDB, utc_now_iso
 from orchestrator.execution_backend import LocalSubprocessBackend
 from orchestrator.gate1_runner import Gate1Runner
+from orchestrator.idempotency import compute_idem_key
 from orchestrator.llm_client import (
     GenerationRequest,
     GenerationResponse,
@@ -543,10 +544,16 @@ class TestCG01RealGenAndPRPath(unittest.TestCase):
             if cand.candidate_id in reviewed_cands:
                 return []
             reviewed_cands.add(cand.candidate_id)
+            req_id = compute_idem_key(
+                run_id,
+                "POST_REVIEW_REQUEST",
+                f"{cand.candidate_id}:{cand.patch_sha256[:12]}:iter-{cand.iteration_no}",
+            )
             decision = "REQUEST_CHANGES" if cand.iteration_no == 1 else "APPROVE"
             body = (
                 "```yaml\n"
                 'schema_version: "v1"\n'
+                f'review_request_id: "{req_id}"\n'
                 f'target_candidate_id: "{cand.candidate_id}"\n'
                 f'target_patch_sha256: "{cand.patch_sha256}"\n'
                 'reviewer_model_id: "gemini-task-agent"\n'
@@ -683,9 +690,15 @@ class TestCG01RealGenAndPRPath(unittest.TestCase):
         )
 
         def _hook(run_id: str, pr_id: str, cand: CandidateRecord) -> list[RemoteComment]:
+            req_id = compute_idem_key(
+                run_id,
+                "POST_REVIEW_REQUEST",
+                f"{cand.candidate_id}:{cand.patch_sha256[:12]}:iter-{cand.iteration_no}",
+            )
             body = (
                 "```yaml\n"
                 'schema_version: "v1"\n'
+                f'review_request_id: "{req_id}"\n'
                 f'target_candidate_id: "{cand.candidate_id}"\n'
                 f'target_patch_sha256: "{cand.patch_sha256}"\n'
                 'reviewer_model_id: "gemini-task-agent"\n'

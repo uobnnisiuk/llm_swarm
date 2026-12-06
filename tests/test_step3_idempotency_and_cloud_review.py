@@ -26,7 +26,16 @@ from orchestrator.models import (
 )
 
 
-def _make_review_yaml(candidate_id: str, patch_sha: str, decision: str = "APPROVE") -> str:
+DEFAULT_TEST_REVIEW_REQUEST_ID = "a" * 24
+
+
+def _make_review_yaml(
+    candidate_id: str,
+    patch_sha: str,
+    decision: str = "APPROVE",
+    *,
+    review_request_id: str = DEFAULT_TEST_REVIEW_REQUEST_ID,
+) -> str:
     return f"""Here is my independent review:
 
 ```yaml
@@ -34,6 +43,7 @@ schema_version: "v1"
 target_candidate_id: "{candidate_id}"
 target_patch_sha256: "{patch_sha}"
 reviewer_model_id: "gemini-task-agent"
+review_request_id: "{review_request_id}"
 decision: "{decision}"
 confidence: "high"
 findings:
@@ -42,7 +52,6 @@ findings:
     line: 12
     category: "clarity"
     description: "Looks minimal and faithful to spec"
-    counterexample_or_evidence: ""
 unresolved_questions: []
 ```
 """

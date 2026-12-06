@@ -1077,11 +1077,15 @@ class RunStateMachine:
                 if not self.cloud_client.is_authorized_reviewer(c.author):
                     continue
                 elapsed_wait = round(time.monotonic() - wait_start, 4)
+                expected_req_id = self.cloud_client.latest_review_request_id(
+                    run_id, candidate.candidate_id
+                )
                 outcome = self.cloud_client.evaluate_review_comment(
                     run_id=run_id,
                     candidate=candidate,
                     comment=c,
                     wait_time_sec=elapsed_wait,
+                    expected_review_request_id=expected_req_id,
                 )
                 if not outcome.is_authorized:
                     continue

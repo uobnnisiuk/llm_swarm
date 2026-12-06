@@ -23,6 +23,7 @@ from orchestrator.config import load_experiment_freeze
 from orchestrator.db import SwarmDB, utc_now_iso
 from orchestrator.execution_backend import LocalSubprocessBackend
 from orchestrator.gate1_runner import Gate1Runner
+from orchestrator.idempotency import compute_idem_key
 from orchestrator.llm_client import (
     GenerationRequest,
     GenerationResponse,
@@ -201,6 +202,7 @@ class TestCG06BTokenNullPersistence(unittest.TestCase):
         base_yaml = (
             "```yaml\n"
             "schema_version: \"v1\"\n"
+            "review_request_id: \"0123456789abcdef01234567\"\n"
             "target_candidate_id: \"cand-1\"\n"
             "target_patch_sha256: \"" + ("a" * 64) + "\"\n"
             "reviewer_model_id: \"gemini-task-agent\"\n"
@@ -319,12 +321,18 @@ class TestCG06BTokenNullPersistence(unittest.TestCase):
 
         def _review_hook(run_id: str, pr_id: str, cand: CandidateRecord) -> list[RemoteComment]:
             review_seq["n"] += 1
+            req_id = compute_idem_key(
+                run_id,
+                "POST_REVIEW_REQUEST",
+                f"{cand.candidate_id}:{cand.patch_sha256[:12]}:iter-{cand.iteration_no}",
+            )
             usage_block = ""
             if run_id == "run-g2-zero":
                 usage_block = "token_usage:\n  prompt_tokens: 0\n  completion_tokens: 0\n"
             body = (
                 "```yaml\n"
                 "schema_version: \"v1\"\n"
+                f"review_request_id: \"{req_id}\"\n"
                 f"target_candidate_id: \"{cand.candidate_id}\"\n"
                 f"target_patch_sha256: \"{cand.patch_sha256}\"\n"
                 "reviewer_model_id: \"gemini-task-agent\"\n"

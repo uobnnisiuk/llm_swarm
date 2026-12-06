@@ -24,6 +24,7 @@ from orchestrator.config import load_experiment_freeze
 from orchestrator.db import SwarmDB, utc_now_iso
 from orchestrator.execution_backend import LocalSubprocessBackend
 from orchestrator.gate1_runner import Gate1Runner
+from orchestrator.idempotency import compute_idem_key
 from orchestrator.llm_client import GenerationRequest, GenerationResponse, MockLLMClient
 from orchestrator.models import (
     AgentVerdict,
@@ -136,6 +137,11 @@ class TestStep4StateMachineSchedulerReconcile(unittest.TestCase):
 
         def _review_hook(run_id: str, pr_id: str, cand: CandidateRecord) -> list[RemoteComment]:
             g2_review_counter["count"] += 1
+            req_id = compute_idem_key(
+                run_id,
+                "POST_REVIEW_REQUEST",
+                f"{cand.candidate_id}:{cand.patch_sha256[:12]}:iter-{cand.iteration_no}",
+            )
             if run_id.endswith("-g2") and cand.iteration_no == 1:
                 decision = "REQUEST_CHANGES"
             else:
@@ -143,6 +149,7 @@ class TestStep4StateMachineSchedulerReconcile(unittest.TestCase):
             body = (
                 "```yaml\n"
                 "schema_version: \"v1\"\n"
+                f"review_request_id: \"{req_id}\"\n"
                 f"target_candidate_id: \"{cand.candidate_id}\"\n"
                 f"target_patch_sha256: \"{cand.patch_sha256}\"\n"
                 "reviewer_model_id: \"gemini-task-agent\"\n"
