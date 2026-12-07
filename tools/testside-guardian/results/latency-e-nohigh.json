@@ -1,0 +1,204 @@
+{
+  "host_mem_total_mib": 14394.2,
+  "host_mem_available_start_mib": 12762.9,
+  "mode": "anon",
+  "trigger": "trigger_e",
+  "memory_high_ratio": null,
+  "results_by_size": {
+    "512": {
+      "summary": {
+        "completed_trials": 2,
+        "procs_zero_ms": {
+          "min": 64.21,
+          "median": 64.59,
+          "max": 64.98,
+          "n": 2
+        },
+        "mem_current_zero_ms": {
+          "min": 59.33,
+          "median": 61.77,
+          "max": 64.21,
+          "n": 2
+        },
+        "mem_available_recovered_ms": {
+          "min": 58.38,
+          "median": 58.86,
+          "max": 59.33,
+          "n": 2
+        }
+      },
+      "trials": [
+        {
+          "target_mib": 512,
+          "mode": "anon",
+          "trigger_mode": "trigger_e",
+          "status": "ok",
+          "abort_source": "guardian_daemon",
+          "abort_reasons": [
+            "cgroup_anon_near_limit: cgroup=swarm-test.slice/swarm-test-1796644738-892200.scope anon=552.80 MiB (579657728 B) + shmem=0 B (0 B) = total=552.80 MiB (579657728 B) / max=620.00 MiB (650117120 B) (89.2% >= 85.0%)"
+          ],
+          "kill_method": "cgroup.kill",
+          "peak_slice_mem_mib": 554.93,
+          "mem_avail_baseline_mib": 12752.66,
+          "mem_avail_min_mib": 12188.93,
+          "latencies": {
+            "procs_zero_ms": 64.98,
+            "mem_current_zero_ms": 59.33,
+            "mem_available_recovered_ms": 59.33
+          },
+          "trial": 1
+        },
+        {
+          "target_mib": 512,
+          "mode": "anon",
+          "trigger_mode": "trigger_e",
+          "status": "ok",
+          "abort_source": "guardian_daemon",
+          "abort_reasons": [
+            "cgroup_anon_near_limit: cgroup=swarm-test.slice/swarm-test-1796644739-892206.scope anon=556.22 MiB (583237632 B) + shmem=0 B (0 B) = total=556.22 MiB (583237632 B) / max=620.00 MiB (650117120 B) (89.7% >= 85.0%)"
+          ],
+          "kill_method": "cgroup.kill",
+          "peak_slice_mem_mib": 556.92,
+          "mem_avail_baseline_mib": 12755.41,
+          "mem_avail_min_mib": 12188.86,
+          "latencies": {
+            "procs_zero_ms": 64.21,
+            "mem_current_zero_ms": 64.21,
+            "mem_available_recovered_ms": 58.38
+          },
+          "trial": 2
+        }
+      ]
+    },
+    "1024": {
+      "summary": {
+        "completed_trials": 2,
+        "procs_zero_ms": {
+          "min": 115.09,
+          "median": 120.37,
+          "max": 125.64,
+          "n": 2
+        },
+        "mem_current_zero_ms": {
+          "min": 115.09,
+          "median": 117.44,
+          "max": 119.78,
+          "n": 2
+        },
+        "mem_available_recovered_ms": {
+          "min": 103.4,
+          "median": 108.66,
+          "max": 113.91,
+          "n": 2
+        }
+      },
+      "trials": [
+        {
+          "target_mib": 1024,
+          "mode": "anon",
+          "trigger_mode": "trigger_e",
+          "status": "ok",
+          "abort_source": "guardian_daemon",
+          "abort_reasons": [
+            "cgroup_anon_near_limit: cgroup=swarm-test.slice/swarm-test-1796644740-892212.scope anon=1.04 GiB (1117351936 B) + shmem=0 B (0 B) = total=1.04 GiB (1117351936 B) / max=1.20 GiB (1283457024 B) (87.1% >= 85.0%)"
+          ],
+          "kill_method": "cgroup.kill",
+          "peak_slice_mem_mib": 1067.47,
+          "mem_avail_baseline_mib": 12755.27,
+          "mem_avail_min_mib": 11678.57,
+          "latencies": {
+            "procs_zero_ms": 115.09,
+            "mem_current_zero_ms": 115.09,
+            "mem_available_recovered_ms": 103.4
+          },
+          "trial": 1
+        },
+        {
+          "target_mib": 1024,
+          "mode": "anon",
+          "trigger_mode": "trigger_e",
+          "status": "ok",
+          "abort_source": "guardian_daemon",
+          "abort_reasons": [
+            "cgroup_anon_near_limit: cgroup=swarm-test.slice/swarm-test-1796644742-892218.scope anon=1.06 GiB (1140183040 B) + shmem=0 B (0 B) = total=1.06 GiB (1140183040 B) / max=1.20 GiB (1283457024 B) (88.8% >= 85.0%)"
+          ],
+          "kill_method": "cgroup.kill",
+          "peak_slice_mem_mib": 1090.93,
+          "mem_avail_baseline_mib": 12755.81,
+          "mem_avail_min_mib": 11655.29,
+          "latencies": {
+            "procs_zero_ms": 125.64,
+            "mem_current_zero_ms": 119.78,
+            "mem_available_recovered_ms": 113.91
+          },
+          "trial": 2
+        }
+      ]
+    },
+    "2048": {
+      "summary": {
+        "completed_trials": 2,
+        "procs_zero_ms": {
+          "min": 228.3,
+          "median": 229.26,
+          "max": 230.23,
+          "n": 2
+        },
+        "mem_current_zero_ms": {
+          "min": 228.3,
+          "median": 229.26,
+          "max": 230.23,
+          "n": 2
+        },
+        "mem_available_recovered_ms": {
+          "min": 206.48,
+          "median": 208.5,
+          "max": 210.52,
+          "n": 2
+        }
+      },
+      "trials": [
+        {
+          "target_mib": 2048,
+          "mode": "anon",
+          "trigger_mode": "trigger_e",
+          "status": "ok",
+          "abort_source": "guardian_daemon",
+          "abort_reasons": [
+            "cgroup_anon_near_limit: cgroup=swarm-test.slice/swarm-test-1796644744-892224.scope anon=2.04 GiB (2193719296 B) + shmem=0 B (0 B) = total=2.04 GiB (2193719296 B) / max=2.37 GiB (2545942528 B) (86.2% >= 85.0%)"
+          ],
+          "kill_method": "cgroup.kill",
+          "peak_slice_mem_mib": 2095.46,
+          "mem_avail_baseline_mib": 12760.07,
+          "mem_avail_min_mib": 10652.93,
+          "latencies": {
+            "procs_zero_ms": 228.3,
+            "mem_current_zero_ms": 228.3,
+            "mem_available_recovered_ms": 210.52
+          },
+          "trial": 1
+        },
+        {
+          "target_mib": 2048,
+          "mode": "anon",
+          "trigger_mode": "trigger_e",
+          "status": "ok",
+          "abort_source": "guardian_daemon",
+          "abort_reasons": [
+            "cgroup_anon_near_limit: cgroup=swarm-test.slice/swarm-test-1796644747-892230.scope anon=2.02 GiB (2170392576 B) + shmem=0 B (0 B) = total=2.02 GiB (2170392576 B) / max=2.37 GiB (2545942528 B) (85.2% >= 85.0%)"
+          ],
+          "kill_method": "cgroup.kill",
+          "peak_slice_mem_mib": 2074.49,
+          "mem_avail_baseline_mib": 12757.52,
+          "mem_avail_min_mib": 10670.31,
+          "latencies": {
+            "procs_zero_ms": 230.23,
+            "mem_current_zero_ms": 230.23,
+            "mem_available_recovered_ms": 206.48
+          },
+          "trial": 2
+        }
+      ]
+    }
+  }
+}
