@@ -1,0 +1,139 @@
+{
+  "host_mem_total_mib": 14394.2,
+  "host_mem_available_start_mib": 12764.6,
+  "mode": "anon",
+  "trigger": "undertaker_sigkill",
+  "memory_high_ratio": null,
+  "results_by_size": {
+    "512": {
+      "summary": {
+        "completed_trials": 2,
+        "procs_zero_ms": {
+          "min": 57.4,
+          "median": 57.47,
+          "max": 57.55,
+          "n": 2
+        },
+        "mem_current_zero_ms": {
+          "min": 51.7,
+          "median": 54.55,
+          "max": 57.4,
+          "n": 2
+        },
+        "mem_available_recovered_ms": {
+          "min": 51.56,
+          "median": 51.63,
+          "max": 51.7,
+          "n": 2
+        }
+      },
+      "trials": [
+        {
+          "target_mib": 512,
+          "mode": "anon",
+          "trigger_mode": "undertaker_sigkill",
+          "status": "ok",
+          "abort_source": "undertaker",
+          "abort_reasons": [
+            "undertaker_daemon_dead: pid=892314"
+          ],
+          "kill_method": "cgroup.kill",
+          "peak_slice_mem_mib": 503.69,
+          "mem_avail_baseline_mib": 12740.01,
+          "mem_avail_min_mib": 12236.66,
+          "latencies": {
+            "procs_zero_ms": 57.4,
+            "mem_current_zero_ms": 57.4,
+            "mem_available_recovered_ms": 51.56
+          },
+          "trial": 1
+        },
+        {
+          "target_mib": 512,
+          "mode": "anon",
+          "trigger_mode": "undertaker_sigkill",
+          "status": "ok",
+          "abort_source": "undertaker",
+          "abort_reasons": [
+            "undertaker_daemon_dead: pid=892322"
+          ],
+          "kill_method": "cgroup.kill",
+          "peak_slice_mem_mib": 480.66,
+          "mem_avail_baseline_mib": 12741.45,
+          "mem_avail_min_mib": 12262.2,
+          "latencies": {
+            "procs_zero_ms": 57.55,
+            "mem_current_zero_ms": 51.7,
+            "mem_available_recovered_ms": 51.7
+          },
+          "trial": 2
+        }
+      ]
+    },
+    "1024": {
+      "summary": {
+        "completed_trials": 2,
+        "procs_zero_ms": {
+          "min": 107.39,
+          "median": 111.07,
+          "max": 114.75,
+          "n": 2
+        },
+        "mem_current_zero_ms": {
+          "min": 101.62,
+          "median": 105.14,
+          "max": 108.66,
+          "n": 2
+        },
+        "mem_available_recovered_ms": {
+          "min": 95.84,
+          "median": 99.24,
+          "max": 102.64,
+          "n": 2
+        }
+      },
+      "trials": [
+        {
+          "target_mib": 1024,
+          "mode": "anon",
+          "trigger_mode": "undertaker_sigkill",
+          "status": "ok",
+          "abort_source": "undertaker",
+          "abort_reasons": [
+            "undertaker_daemon_dead: pid=892330"
+          ],
+          "kill_method": "cgroup.kill",
+          "peak_slice_mem_mib": 968.78,
+          "mem_avail_baseline_mib": 12745.3,
+          "mem_avail_min_mib": 11778.77,
+          "latencies": {
+            "procs_zero_ms": 107.39,
+            "mem_current_zero_ms": 101.62,
+            "mem_available_recovered_ms": 95.84
+          },
+          "trial": 1
+        },
+        {
+          "target_mib": 1024,
+          "mode": "anon",
+          "trigger_mode": "undertaker_sigkill",
+          "status": "ok",
+          "abort_source": "undertaker",
+          "abort_reasons": [
+            "undertaker_daemon_dead: pid=892338"
+          ],
+          "kill_method": "cgroup.kill",
+          "peak_slice_mem_mib": 974.04,
+          "mem_avail_baseline_mib": 12747.96,
+          "mem_avail_min_mib": 11772.09,
+          "latencies": {
+            "procs_zero_ms": 114.75,
+            "mem_current_zero_ms": 108.66,
+            "mem_available_recovered_ms": 102.64
+          },
+          "trial": 2
+        }
+      ]
+    }
+  }
+}
