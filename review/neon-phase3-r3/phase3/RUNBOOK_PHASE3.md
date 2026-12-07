@@ -47,14 +47,18 @@
 
 ### 所有者の操作回数・コマンド数の確定（SWARM-ADV-12〜16 対策済み）
 - **推奨**: SSH 切断耐性のため `tmux` セッション内での実行を推奨（なお `run_phase3_evo.sh` 側でも `SIGHUP` を捕捉して自動切り戻し＋ログ書き出しを実行する）。
-- **所有者の管理者（`sudo`）操作**: **計 1 回・1 コマンドのみ**
+- **所有者の管理者（`sudo`）操作**: **計 1 回・1 コマンドのみ**（V07 明示的延期 `-- --defer-v07` つき）
   ```bash
   cd ~/isolation-study
-  sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -rf \"$S\"" EXIT; trap "exit 129" HUP; install -o root -g root -m 0700 phase3/stage_and_run.sh "$S/stage_and_run.sh"; echo "f5c5068c259ca3c41facbe1a420a1d0dfb8b95a93d038c97ab3f1dd4c3e4a09e  $S/stage_and_run.sh" | sha256sum -c -; bash "$S/stage_and_run.sh" --src "$PWD" --stage-dir "$S"'
+  sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -rf \"$S\"" EXIT; trap "exit 129" HUP; install -o root -g root -m 0700 phase3/stage_and_run.sh "$S/stage_and_run.sh"; echo "9306069b220f5ae6f859a624d26dfa3fbdae3d9f02b6c3756462aa9a0d418bae  $S/stage_and_run.sh" | sha256sum -c -; bash "$S/stage_and_run.sh" --src "$PWD" --stage-dir "$S" -- --defer-v07'
   ```
+- **V07（合算メモリ制限実証）の明示的延期（`--defer-v07`）について（2026-12-07 判断）**:
+  - **延期の理由**: 2026-12-07 の切り分けにより、隔離された cgroup 内で発生する OOM であっても、カーネルログを監視する本番保護機構が反応して本番 LLM サービスを停止させうることが確認された。本番保護機構は緩和しない方針のため、通常稼働中の EVO 実機では V07 のメモリ圧力試験を実施せず、`--defer-v07` で明示的に延期する。
+  - **挙動**: `stage_and_run.sh` 末尾の `-- --defer-v07` が `run_phase3_evo.sh` へ転送され、full モードの検証段階（02・10）の `verify_evo.sh` に `--defer-v07` として伝播する。V07 はメモリ圧力試験を一切実行せず、PASS/SKIP/FAIL とは別の **DEFERRED** 状態（専用カウンタ `DEFERRED=1`）で記録され、段階 02/10 は `PASS_WITH_DEFERRED`、最終状態は `INSTALLED_WITH_DEFERRED_ITEMS` と明示される（延期した V07 を PASS 扱いにすることは決してない）。`--defer-v07` を指定しない場合は従来どおり V07 が実行される（既存の `MemAvailable < 8 GiB` 自動 SKIP も維持）。
+  - **解消条件**: **V07 の EVO 実証は本番利用認定の前提条件**である。保守窓など本番サービスへの影響を安全に管理できる別途計画を用意した上で、`--defer-v07` を外して EVO 実機で V07 を実施・合格させること。
 - **SWARM-ADV-12（ユーザー書込み可能領域からの root 実行・TOCTOU すり替え）対策の仕組み**:
   1. 一般ユーザーが書込み不能な `/run` 配下（`/` および `/run` ともに `root:root 0755`）に一時ディレクトリ `$S`（`root:root 0700`）を作成する。
-  2. まず `phase3/stage_and_run.sh` のみを `$S` へコピーし、所有者のコマンドに含まれるレビュー済み SHA-256（`f5c5068c259ca3c41facbe1a420a1d0dfb8b95a93d038c97ab3f1dd4c3e4a09e`）と root 自身が照合する（不一致なら即停止し、1 行も未検証コードを実行しない）。
+  2. まず `phase3/stage_and_run.sh` のみを `$S` へコピーし、所有者のコマンドに含まれるレビュー済み SHA-256（`9306069b220f5ae6f859a624d26dfa3fbdae3d9f02b6c3756462aa9a0d418bae`）と root 自身が照合する（不一致なら即停止し、1 行も未検証コードを実行しない）。
   3. 検証済み `stage_and_run.sh` が `phase3/MANIFEST.sha256` を `$S` へコピーして内蔵ハッシュと照合し、マニフェスト記載の全 11 ファイル（シンボリックリンク拒否）を `$S` へ複製後、`sha256sum -c phase3/MANIFEST.sha256` を通過した後にのみ `$S` から `run_phase3_evo.sh` を起動する。
   4. 実行中のルート側ログはすべて `$S/.run_logs`（`root:root`）に書き込み、終了時に `$SUDO_USER` へ権限降格して `results/phase3_evo_run_<日時>/` へ書き出す（root はホーム配下へ一切書き込まない）。終了時に `trap` が `$S` を自動削除するため、承認範囲の 2 ファイル以外に永続ファイルは一切残らない。
   5. 誤ってホーム配下から直接 `sudo bash phase3/run_phase3_evo.sh`（または `install_evo.sh` / `rollback_evo.sh`）を実行した場合、各スクリプト内蔵のパス保護ガードが一般ユーザー書込み可能パスを検知して **fail-closed で拒否** する。
@@ -67,14 +71,14 @@ EVO に `isolation-study/` フォルダを転送（例: `scp -r` / `rsync`）し
 ### 2.1 （任意）事前ドライラン確認（変更なし・sudo 不要）
 ```bash
 cd ~/isolation-study
-bash phase3/run_phase3_evo.sh --dry-run
+bash phase3/run_phase3_evo.sh --dry-run --defer-v07
 ```
-- 期待結果: 全 10 段階のドライラン（`install_evo.sh --dry-run` / `rollback_evo.sh --dry-run` の SHA-256 一致・静的リンク確認・`--help` ABI 疎通 OK・各段階の実行計画出力）が `DRY_RUN_PASSED` で完了すること。
+- 期待結果: 全 10 段階のドライラン（`install_evo.sh --dry-run` / `rollback_evo.sh --dry-run` の SHA-256 一致・静的リンク確認・`--help` ABI 疎通 OK・段階 02/10 への `--defer-v07` 伝播確認）が `DRY_RUN_PASSED_WITH_V07_DEFERRED` で完了すること。
 
-### 2.2 本実行（所有者が sudo で 1 回のみ実行）
+### 2.2 本実行（所有者が sudo で 1 回のみ実行・V07 延期指定つき）
 ```bash
 cd ~/isolation-study
-sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -rf \"$S\"" EXIT; trap "exit 129" HUP; install -o root -g root -m 0700 phase3/stage_and_run.sh "$S/stage_and_run.sh"; echo "f5c5068c259ca3c41facbe1a420a1d0dfb8b95a93d038c97ab3f1dd4c3e4a09e  $S/stage_and_run.sh" | sha256sum -c -; bash "$S/stage_and_run.sh" --src "$PWD" --stage-dir "$S"'
+sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -rf \"$S\"" EXIT; trap "exit 129" HUP; install -o root -g root -m 0700 phase3/stage_and_run.sh "$S/stage_and_run.sh"; echo "9306069b220f5ae6f859a624d26dfa3fbdae3d9f02b6c3756462aa9a0d418bae  $S/stage_and_run.sh" | sha256sum -c -; bash "$S/stage_and_run.sh" --src "$PWD" --stage-dir "$S" -- --defer-v07'
 ```
 
 **`run_phase3_evo.sh` が自動実行する全 10 段階（各段階ログとサマリーは `results/phase3_evo_run_<日時>/` に保存）**:
@@ -82,7 +86,7 @@ sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -r
 | 段階 | 実行スクリプト | 実行権限 | 内容 |
 |---|---|---|---|
 | 01 | `phase3/install_evo.sh` | root | 事前検証・2 ファイル配置・AppArmor ロード・基本確認 |
-| 02 | `phase3/verify_evo.sh --mode full` | 一般ユーザー（`$SUDO_USER`） | 初回実機検証（V01〜V09） |
+| 02 | `phase3/verify_evo.sh --mode full --defer-v07` | 一般ユーザー（`$SUDO_USER`） | 初回実機検証（V01〜V06, V08〜V09 実施；V07 は `DEFERRED` 記録） |
 | 03 | `phase3/rollback_evo.sh --unload-only` | root | AppArmor プロファイルのみアンロード |
 | 04 | `phase3/verify_evo.sh --mode post-unload` | 一般ユーザー（`$SUDO_USER`） | fail-closed（終了コード 77 / `ERR_USERNS_EPERM`）確認 |
 | 05 | `phase3/rollback_evo.sh --reload` | root | AppArmor プロファイル再ロード |
@@ -90,12 +94,12 @@ sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -r
 | 07 | `phase3/rollback_evo.sh --remove` | root | プロファイルアンロード＋2 ファイル完全削除 |
 | 08 | `phase3/verify_evo.sh --mode post-remove` | 一般ユーザー（`$SUDO_USER`） | 原状回復（ファイル不在・`sysctl==1`・`unshare -Ur` 拒否）確認 |
 | 09 | `phase3/install_evo.sh` | root | 最終再導入 |
-| 10 | `phase3/verify_evo.sh --mode full` | 一般ユーザー（`$SUDO_USER`） | 最終実機検証（V01〜V09） |
+| 10 | `phase3/verify_evo.sh --mode full --defer-v07` | 一般ユーザー（`$SUDO_USER`） | 最終実機検証（V01〜V06, V08〜V09 実施；V07 は `DEFERRED` 記録） |
 
 **途中失敗時の安全停止仕様**:
 - デフォルト（`--on-failure rollback`）では、途中のいずれかの段階で失敗した場合に自動で `phase3/rollback_evo.sh --remove` を実行して未導入状態へ切り戻し、`Final host state: ROLLED_BACK` およびホスト状態スナップショット（ファイル有無・`aa-status`・`sysctl`）を明示して停止する。
-- 調査のため配置状態を残して停止したい場合は、上記 1 コマンド末尾の `stage_and_run.sh` 引数に `-- --on-failure keep` を追加して実行でき、その場合は `Final host state: INSTALLED_UNVERIFIED`（または `PARTIAL_KEPT`）を明示して停止する。
-- 期待結果: 全 10 段階が `PASS` となり、`Final host state: INSTALLED_AND_VERIFIED (全10段階合格・導入済み)` で終了コード `0` を返すこと。
+- 調査のため配置状態を残して停止したい場合は、上記 1 コマンド末尾の `stage_and_run.sh` 引数に `-- --defer-v07 --on-failure keep` を指定して実行でき、その場合は `Final host state: INSTALLED_UNVERIFIED`（または `PARTIAL_KEPT`）を明示して停止する。
+- 期待結果（`--defer-v07` 指定時）: 段階 01, 03〜09 が `PASS`、段階 02, 10 が `PASS_WITH_DEFERRED`（`FAIL=0, DEFERRED=1`）となり、`Final host state: INSTALLED_WITH_DEFERRED_ITEMS (導入済み・V07延期あり — 全項目検証済みではありません。V07 EVO実証は保守窓等で別途実施必須)` で終了コード `0` を返すこと。（保守窓等で `--defer-v07` を外して全項目合格した場合は `INSTALLED_AND_VERIFIED (全10段階合格・導入済み)` となる。）
 
 ---
 
@@ -105,6 +109,9 @@ sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -r
 
 ```bash
 cd ~/isolation-study
+# 本番稼働中の EVO（V07 を明示的延期）:
+bash phase3/verify_evo.sh --defer-v07
+# 保守窓等で V07 も含めて全項目実施する場合:
 bash phase3/verify_evo.sh
 ```
 
@@ -121,6 +128,7 @@ bash phase3/verify_evo.sh
 - **V05**: ホスト `$HOME`、`$HOME/.ssh`、`~/.aws`、`~/.config`、`~/.netrc`、一時カナリアファイル、`/root`、`/etc/shadow`、GPU デバイス（`/dev/nvidia*`, `/dev/dri*`, `/dev/kfd`）、`/dev/kvm`、ディスクデバイスがサンドボックス内から完全に不可視であること
 - **V06**: サンドボックス内から `127.0.0.1:18080/18081/18082` へ接続できないこと
 - **V07**: 合算資源制限（`~/.config/systemd/user/neon-sandbox.slice` の `MemoryHigh=1800M` / `MemoryMax=2G` / `MemorySwapMax=0`）
+  - **明示的延期（`--defer-v07`）と解消条件**: 2026-12-07 の判断により、隔離 cgroup 内 OOM でもカーネルログ監視の本番保護機構が反応して本番 LLM を停止させうるため、本番稼働中の EVO 実機では `--defer-v07` で明示的延期とする（メモリ圧力試験は一切実行せず、`DEFERRED=1` として記録。既存の `MemAvailable < 8 GiB` 自動 `SKIP` とは明確に区別される）。**V07 の EVO 実証は本番利用認定の前提条件**であり、保守窓等の安全な計画の下で `--defer-v07` を外して別途実施・合格させること。
   - **設定見直しの理由**: `MemorySwapMax=0` 下では匿名ページをスワップ回収できないため、`MemoryHigh=1G` と `MemoryMax=2G` のように 2 倍の開きがあると、1G 超過後に Linux cgroup v2 の `mem_cgroup_handle_over_high()` ペナルティスリープ（`D` 状態）が増大し、`MemoryMax=2G` の OOM kill に到達する前にタイムアウト停滞する。`MemoryHigh=1800M`（上限の約 88%）とすることで通常負荷帯の不要な減速を防ぎつつ、超過時に速やかに `MemoryMax=2G` のハード上限（OOM kill）へ到達させる設計とした。
   - **検証手順**: 単一サンドボックス（700MB RSS / 個別上限 `MemoryMax=900M`, `MemoryHigh=850M`、時間上限 30 秒）が成功することを確認した上で、4 並列（合計 2.8GB > slice 上限 2G、6 秒保持、時間上限 45 秒、`--v07-timeout` で変更可）を実行する（※空きメモリ 8GB 未満の場合は安全のため自動スキップ）。
   - **観測項目**: 実行前後の cgroup v2 `memory.events`（`high`, `max`, `oom`, `oom_kill`）、`memory.peak`、各ワーカーの終了コード（`w1..w4`）、スライス内 `D` 状態プロセス数を記録する。時間上限を超えた場合は `systemctl --user kill/stop neon-sandbox.slice`・`cgroup.kill`・追跡 PID の強制終了で確実に回収し、`FAIL` を記録した上で後続の **V08 / V09 へ継続** する。
@@ -134,7 +142,7 @@ bash phase3/verify_evo.sh
   - ※V04（`test_isolation.sh`、上限 120 秒）や V03 / V05 / V06 等にも時間上限を設け、検証セッション全体のハングを防止している。
 - **V09**: 検証後の本番 LLM サービス（`127.0.0.1:18080/18081/18082`）疎通・メモリ使用量確認（無影響確認）
 
-- 期待結果: `FAIL=0`、`SKIP=0`（環境制約が無い限り）で終了コード `0`。
+- 期待結果: `FAIL=0`、`SKIP=0`（環境制約が無い限り）で終了コード `0`。`--defer-v07` 指定時は `DEFERRED=1`、`STATUS: PASSED_WITH_DEFERRED` が明示される。
 
 ### （任意）EVO 実機ベンチマーク
 基本検証合格後、必要であれば以下で EVO 実機での起動時間・16 並列挙動を記録できる（ユーザー権限のみ）。
@@ -152,7 +160,7 @@ NEON_SANDBOX_LAUNCHER=/usr/local/libexec/neon-sandbox/neon-sandbox-launcher \
 ### Step 4-1: プロファイルのみアンロード（所有者・sudo）
 ```bash
 cd ~/isolation-study
-sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -rf \"$S\"" EXIT; trap "exit 129" HUP; install -o root -g root -m 0700 phase3/stage_and_run.sh "$S/stage_and_run.sh"; echo "f5c5068c259ca3c41facbe1a420a1d0dfb8b95a93d038c97ab3f1dd4c3e4a09e  $S/stage_and_run.sh" | sha256sum -c -; bash "$S/stage_and_run.sh" --src "$PWD" --stage-dir "$S" --target rollback_evo.sh -- --unload-only'
+sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -rf \"$S\"" EXIT; trap "exit 129" HUP; install -o root -g root -m 0700 phase3/stage_and_run.sh "$S/stage_and_run.sh"; echo "9306069b220f5ae6f859a624d26dfa3fbdae3d9f02b6c3756462aa9a0d418bae  $S/stage_and_run.sh" | sha256sum -c -; bash "$S/stage_and_run.sh" --src "$PWD" --stage-dir "$S" --target rollback_evo.sh -- --unload-only'
 ```
 
 ### Step 4-2: fail-closed（終了コード 77）確認（もち側・一般ユーザー）
@@ -165,7 +173,7 @@ bash phase3/verify_evo.sh --mode post-unload
 ```bash
 # 所有者:
 cd ~/isolation-study
-sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -rf \"$S\"" EXIT; trap "exit 129" HUP; install -o root -g root -m 0700 phase3/stage_and_run.sh "$S/stage_and_run.sh"; echo "f5c5068c259ca3c41facbe1a420a1d0dfb8b95a93d038c97ab3f1dd4c3e4a09e  $S/stage_and_run.sh" | sha256sum -c -; bash "$S/stage_and_run.sh" --src "$PWD" --stage-dir "$S" --target rollback_evo.sh -- --reload'
+sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -rf \"$S\"" EXIT; trap "exit 129" HUP; install -o root -g root -m 0700 phase3/stage_and_run.sh "$S/stage_and_run.sh"; echo "9306069b220f5ae6f859a624d26dfa3fbdae3d9f02b6c3756462aa9a0d418bae  $S/stage_and_run.sh" | sha256sum -c -; bash "$S/stage_and_run.sh" --src "$PWD" --stage-dir "$S" --target rollback_evo.sh -- --reload'
 ```
 ```bash
 # もち側:
@@ -177,7 +185,7 @@ bash phase3/verify_evo.sh --mode post-reload
 ```bash
 # 所有者:
 cd ~/isolation-study
-sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -rf \"$S\"" EXIT; trap "exit 129" HUP; install -o root -g root -m 0700 phase3/stage_and_run.sh "$S/stage_and_run.sh"; echo "f5c5068c259ca3c41facbe1a420a1d0dfb8b95a93d038c97ab3f1dd4c3e4a09e  $S/stage_and_run.sh" | sha256sum -c -; bash "$S/stage_and_run.sh" --src "$PWD" --stage-dir "$S" --target rollback_evo.sh -- --remove'
+sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -rf \"$S\"" EXIT; trap "exit 129" HUP; install -o root -g root -m 0700 phase3/stage_and_run.sh "$S/stage_and_run.sh"; echo "9306069b220f5ae6f859a624d26dfa3fbdae3d9f02b6c3756462aa9a0d418bae  $S/stage_and_run.sh" | sha256sum -c -; bash "$S/stage_and_run.sh" --src "$PWD" --stage-dir "$S" --target rollback_evo.sh -- --remove'
 ```
 ```bash
 # もち側:
@@ -214,5 +222,5 @@ bash phase3/verify_evo.sh --mode post-remove
 | ランチャーコピー（別パス）が EPERM / rc=77 で拒否されること | **未検証（EVO 実機必須）** | V03c で検証 |
 | プロファイルアンロード→rc=77・削除→原状回復・再ロード→復旧→再導入 | **未検証（EVO 実機必須）** | `run_phase3_evo.sh` の段階 03〜10 で自動検証 |
 | 本番 LLM サービス（`127.0.0.1:18080〜18082`）への無影響とポート遮断 | **未検証（EVO 実機必須）** | V01 / V06 / V09 で検証 |
-| `neon-sandbox.slice` 合算上限（`MemoryHigh=1800M` / `MemoryMax=2G`）の実負荷発動 | K8（WSL2）で事前確認（WSL2 制約で `oom_kill` 未到達の場合は観測データ記録） | EVO 実機（V07）で `max`/`oom`/`oom_kill >= 1` とワーカー強制終了を検証 |
+| `neon-sandbox.slice` 合算上限（`MemoryHigh=1800M` / `MemoryMax=2G`）の実負荷発動 | K8（WSL2）で事前確認（WSL2 制約で `oom_kill` 未到達の場合は観測データ記録） | **延期（`--defer-v07` / `DEFERRED`）**: 本番保護機構との相互作用（2026-12-07 判断）により通常稼働中の EVO では延期。本番利用認定前に保守窓等の安全な計画で `--defer-v07` なしにて別途実証必須 |
 | SWARM-ADV-12 すり替え攻撃耐性（事前改ざん・マニフェスト改ざん・symlink・実行中ソース上書き・パス保護ガード） | K8 で自動テスト実施（`tests/test_adv12_tamper.sh`、非 root 範囲） | EVO 実機で実際の `uid=0`＋`/run`（`root:root 0755`）上のステージング・自動削除・ログ書き出しを検証 |
