@@ -350,6 +350,96 @@ class TestAdv8LedgerIntegrity(unittest.TestCase):
         self.assertTrue(any(ref.endswith(f" {latest_sha}") for ref in mirror_refs))
         self.assertEqual(len(list(sqlite_snaps.glob("*.db"))), 3)
 
+    def test_cli_evaluate_rewound_ledger_fails_closed_without_mutation(self) -> None:
+        mirror_bare = self._init_bare_mirror("eval_rewind_mirror.git")
+        sync = LedgerSyncBackup(
+            self.ledger_dir,
+            self.db,
+            mirror_git_remote=str(mirror_bare),
+        )
+        sync.ensure_ledger_repo()
+        run_id = "run-adv8-eval-rewind"
+        self._create_run(run_id)
+        shas = self._run_three_transitions(sync, run_id, sync_backup=True)
+        mirror_refs_before = _list_refs(mirror_bare)
+        self.assertTrue(mirror_refs_before)
+
+        subprocess.run(
+            ["git", "-C", str(self.ledger_dir), "reset", "--hard", "HEAD~2"],
+            check=True,
+            capture_output=True,
+        )
+
+        head_before = sync.head_sha()
+        run_before = self.db.get_run(run_id)
+        self.assertIsNotNone(run_before)
+        assert run_before is not None
+        self.assertEqual(run_before.ledger_git_sha, shas[-1])
+        self.assertNotEqual(head_before, run_before.ledger_git_sha)
+
+        for label, mirror_remote in (
+            ("without_mirror", ""),
+            ("with_mirror", str(mirror_bare)),
+        ):
+            with self.subTest(config=label):
+                np_path = self._write_node_paths(
+                    ledger_dir=self.ledger_dir,
+                    backup_target=str(self.base / f"backup_target_eval_rewind_{label}"),
+                    mirror_remote=mirror_remote,
+                )
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    rc = cli_main(
+                        [
+                            "--freeze-config",
+                            str(FREEZE_YAML),
+                            "--node-paths",
+                            str(np_path),
+                            "evaluate",
+                        ]
+                    )
+                self.assertEqual(rc, 20, err_buf.getvalue())
+                self.assertEqual(sync.head_sha(), head_before)
+                run_after = self.db.get_run(run_id)
+                self.assertIsNotNone(run_after)
+                assert run_after is not None
+                self.assertEqual(run_after.state, run_before.state)
+                self.assertEqual(run_after.ledger_git_sha, run_before.ledger_git_sha)
+                if mirror_remote:
+                    self.assertEqual(_list_refs(mirror_bare), mirror_refs_before)
+
+    def test_cli_evaluate_empty_ledger_dir_fails_closed_without_implicit_init(self) -> None:
+        mirror_bare = self._init_bare_mirror("eval_empty_mirror.git")
+        mirror_refs_before = _list_refs(mirror_bare)
+
+        for label, mirror_remote in (
+            ("without_mirror", ""),
+            ("with_mirror", str(mirror_bare)),
+        ):
+            with self.subTest(config=label):
+                empty_ledger = self.base / f"empty_ledger_eval_{label}"
+                empty_ledger.mkdir(parents=True, exist_ok=True)
+                np_path = self._write_node_paths(
+                    ledger_dir=empty_ledger,
+                    backup_target=str(self.base / f"backup_target_eval_empty_{label}"),
+                    mirror_remote=mirror_remote,
+                )
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    rc = cli_main(
+                        [
+                            "--freeze-config",
+                            str(FREEZE_YAML),
+                            "--node-paths",
+                            str(np_path),
+                            "evaluate",
+                        ]
+                    )
+                self.assertEqual(rc, 20, err_buf.getvalue())
+                self.assertFalse((empty_ledger / ".git").exists())
+                if mirror_remote:
+                    self.assertEqual(_list_refs(mirror_bare), mirror_refs_before)
+
 
 if __name__ == "__main__":
     unittest.main()

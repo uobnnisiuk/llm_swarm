@@ -440,7 +440,7 @@ def cli_main(argv: list[str] | None = None) -> int:
 
         if args.command == "evaluate":
             db.initialize()
-            sync.ensure_ledger_repo()
+            sync.verify_integrity_fail_closed()
             mode_key = (
                 "compute_plane_mode_a"
                 if freeze_cfg.execution_mode.value == "MODE_A_EVO"
