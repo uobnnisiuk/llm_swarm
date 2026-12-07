@@ -49,6 +49,8 @@ VERIFY_USER="${SUDO_USER:-}"
 LOG_DIR=""
 SAVE_LOGS_TO=""
 V07_TIMEOUT=""
+DEFER_V07=0
+V07_DEFER_REASON="本番保護機構との相互作用（cgroup OOM のカーネルログ監視による本番 LLM 停止リスク、2026-12-07 判断）により延期；保守窓等の安全な計画で別途実施必須"
 SKIP_LLM_PORTS=0
 ALLOW_NON_RESTRICTED=0
 CHECK_ROOT_PATH_GUARD=0
@@ -63,6 +65,7 @@ Options:
                              keep     : stop without removing files and report INSTALLED_UNVERIFIED
   --log-dir DIR            Directory for per-stage logs and summary (default: results/phase3_evo_run_<ts>)
   --v07-timeout SECS       Pass --v07-timeout SECS to verify_evo.sh
+  --defer-v07              Pass --defer-v07 to full-mode verify_evo.sh stages (02 and 10)
   --dry-run                Validate scripts and print all 10 stages without modifying the host (no sudo needed)
   --skip-llm-ports         Pass --skip-llm-ports to verify_evo.sh (non-EVO testing only)
   --allow-non-restricted   Pass --allow-non-restricted to verify_evo.sh and --allow-non-restricted-host to install_evo.sh (non-EVO testing only)
@@ -98,6 +101,7 @@ while [[ $# -gt 0 ]]; do
       V07_TIMEOUT="$2"
       shift 2
       ;;
+    --defer-v07) DEFER_V07=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --skip-llm-ports) SKIP_LLM_PORTS=1; shift ;;
     --allow-non-restricted) ALLOW_NON_RESTRICTED=1; shift ;;
@@ -310,6 +314,11 @@ print_summary() {
   echo "Mode            : $([[ ${DRY_RUN} -eq 1 ]] && echo "DRY-RUN" || echo "LIVE")"
   echo "Verify user     : ${VERIFY_USER} (uid=${VERIFY_UID})"
   echo "On-failure mode : ${ON_FAILURE}"
+  if [[ ${DEFER_V07} -eq 1 ]]; then
+    echo "V07 deferral    : ENABLED (--defer-v07: ${V07_DEFER_REASON})"
+  else
+    echo "V07 deferral    : NONE"
+  fi
   echo "Final host state: ${FINAL_HOST_STATE}"
   echo "Summary log     : ${SUMMARY_LOG}"
   echo "--- Stage Results ---"
@@ -356,11 +365,16 @@ run_verify_stage() {
   local stage_log="${LOG_DIR}/${stage_id}.log"
   local t0="${SECONDS}"
 
+  local stage_verify_args=(${VERIFY_COMMON_ARGS[@]+"${VERIFY_COMMON_ARGS[@]}"})
+  if [[ "${mode}" == "full" && ${DEFER_V07} -eq 1 ]]; then
+    stage_verify_args+=(--defer-v07)
+  fi
+
   echo ""
   log ">>> [${stage_id}] ${desc} (as unprivileged user '${VERIFY_USER}', mode=${mode})"
 
   if [[ ${DRY_RUN} -eq 1 ]]; then
-    local msg="DRY-RUN: Would run as '${VERIFY_USER}': bash ${VERIFY_SCRIPT} ${VERIFY_COMMON_ARGS[*]:-} --mode ${mode} --log ${stage_log}"
+    local msg="DRY-RUN: Would run as '${VERIFY_USER}': bash ${VERIFY_SCRIPT} ${stage_verify_args[*]:-} --mode ${mode} --log ${stage_log}"
     echo "${msg}" > "${stage_log}"
     echo "    ${msg}"
     record_stage "${stage_id}" "DRY-RUN-OK" "0" "0" "${stage_log}" "${desc}"
@@ -398,11 +412,11 @@ run_verify_stage() {
   local rc=0
   if command -v runuser >/dev/null 2>&1; then
     ${detach_prefix[@]+"${detach_prefix[@]}"} runuser -u "${VERIFY_USER}" -- env "${verify_env[@]}" \
-      bash "${VERIFY_SCRIPT}" ${VERIFY_COMMON_ARGS[@]+"${VERIFY_COMMON_ARGS[@]}"} --mode "${mode}" --log /dev/null </dev/null 2>&1 | tee "${stage_log}"
+      bash "${VERIFY_SCRIPT}" ${stage_verify_args[@]+"${stage_verify_args[@]}"} --mode "${mode}" --log /dev/null </dev/null 2>&1 | tee "${stage_log}"
     rc=${PIPESTATUS[0]}
   elif command -v sudo >/dev/null 2>&1; then
     ${detach_prefix[@]+"${detach_prefix[@]}"} sudo -u "${VERIFY_USER}" env "${verify_env[@]}" \
-      bash "${VERIFY_SCRIPT}" ${VERIFY_COMMON_ARGS[@]+"${VERIFY_COMMON_ARGS[@]}"} --mode "${mode}" --log /dev/null </dev/null 2>&1 | tee "${stage_log}"
+      bash "${VERIFY_SCRIPT}" ${stage_verify_args[@]+"${stage_verify_args[@]}"} --mode "${mode}" --log /dev/null </dev/null 2>&1 | tee "${stage_log}"
     rc=${PIPESTATUS[0]}
   else
     err "Neither 'runuser' nor 'sudo' is available to drop privileges to '${VERIFY_USER}'."
@@ -411,8 +425,13 @@ run_verify_stage() {
 
   local dur=$((SECONDS - t0))
   if [[ ${rc} -eq 0 ]]; then
-    record_stage "${stage_id}" "PASS" "${rc}" "${dur}" "${stage_log}" "${desc}"
-    log "<<< [${stage_id}] PASS (${dur}s)"
+    if [[ "${mode}" == "full" && ${DEFER_V07} -eq 1 ]] || grep -q '^\[DEFERRED\]' "${stage_log}" 2>/dev/null; then
+      record_stage "${stage_id}" "PASS_WITH_DEFERRED" "${rc}" "${dur}" "${stage_log}" "${desc}"
+      log "<<< [${stage_id}] PASS_WITH_DEFERRED (${dur}s; V07 deferred)"
+    else
+      record_stage "${stage_id}" "PASS" "${rc}" "${dur}" "${stage_log}" "${desc}"
+      log "<<< [${stage_id}] PASS (${dur}s)"
+    fi
     return 0
   else
     record_stage "${stage_id}" "FAIL" "${rc}" "${dur}" "${stage_log}" "${desc}"
@@ -516,12 +535,22 @@ echo "Host            : $(hostname) | $(uname -srm)"
 echo "Mode            : $([[ ${DRY_RUN} -eq 1 ]] && echo "DRY-RUN" || echo "LIVE")"
 echo "Verify user     : ${VERIFY_USER} (uid=${VERIFY_UID})"
 echo "On-failure mode : ${ON_FAILURE}"
+if [[ ${DEFER_V07} -eq 1 ]]; then
+  echo "V07 deferral    : ENABLED (--defer-v07: ${V07_DEFER_REASON})"
+else
+  echo "V07 deferral    : NONE"
+fi
 echo "Log directory   : ${LOG_DIR}"
 echo "================================================================="
 
+FULL_VERIFY_TAG=""
+if [[ ${DEFER_V07} -eq 1 ]]; then
+  FULL_VERIFY_TAG=" [V07 DEFERRED]"
+fi
+
 if [[ ${DRY_RUN} -eq 1 ]]; then
   run_root_stage   "01_install_initial"    "Initial install (dry-run)"              bash "${INSTALL_SCRIPT}" --dry-run ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"} || handle_failure "01_install_initial" "$?"
-  run_verify_stage "02_verify_initial"     "Initial full verification"              "full"                                                                      || handle_failure "02_verify_initial" "$?"
+  run_verify_stage "02_verify_initial"     "Initial full verification${FULL_VERIFY_TAG}" "full"                                                                 || handle_failure "02_verify_initial" "$?"
   run_root_stage   "03_rollback_unload"    "Profile unload (dry-run)"               bash "${ROLLBACK_SCRIPT}" --dry-run --unload-only                           || handle_failure "03_rollback_unload" "$?"
   run_verify_stage "04_verify_post_unload" "Post-unload fail-closed (rc=77) check"  "post-unload"                                                               || handle_failure "04_verify_post_unload" "$?"
   run_root_stage   "05_rollback_reload"    "Profile reload (dry-run)"               bash "${ROLLBACK_SCRIPT}" --dry-run --reload                                || handle_failure "05_rollback_reload" "$?"
@@ -529,16 +558,20 @@ if [[ ${DRY_RUN} -eq 1 ]]; then
   run_root_stage   "07_rollback_remove"    "Full removal (dry-run)"                 bash "${ROLLBACK_SCRIPT}" --dry-run --remove                                || handle_failure "07_rollback_remove" "$?"
   run_verify_stage "08_verify_post_remove" "Post-remove clean host verification"    "post-remove"                                                               || handle_failure "08_verify_post_remove" "$?"
   run_root_stage   "09_install_final"      "Final re-install (dry-run)"             bash "${INSTALL_SCRIPT}" --dry-run ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"} || handle_failure "09_install_final" "$?"
-  run_verify_stage "10_verify_final"       "Final full verification"                "full"                                                                      || handle_failure "10_verify_final" "$?"
+  run_verify_stage "10_verify_final"       "Final full verification${FULL_VERIFY_TAG}" "full"                                                                   || handle_failure "10_verify_final" "$?"
 
-  FINAL_HOST_STATE="DRY_RUN_PASSED (no host changes were made)"
+  if [[ ${DEFER_V07} -eq 1 ]]; then
+    FINAL_HOST_STATE="DRY_RUN_PASSED_WITH_V07_DEFERRED (no host changes were made; V07 will be DEFERRED in stages 02 & 10)"
+  else
+    FINAL_HOST_STATE="DRY_RUN_PASSED (no host changes were made)"
+  fi
   print_summary
   exit 0
 fi
 
 # Live 10-stage end-to-end execution (single owner sudo invocation)
 run_root_stage   "01_install_initial"    "Initial install (install_evo.sh)"              bash "${INSTALL_SCRIPT}" ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"} || handle_failure "01_install_initial" "$?"
-run_verify_stage "02_verify_initial"     "Initial full verification (V01-V09)"           "full"                                                            || handle_failure "02_verify_initial" "$?"
+run_verify_stage "02_verify_initial"     "Initial full verification (V01-V09)${FULL_VERIFY_TAG}" "full"                                                   || handle_failure "02_verify_initial" "$?"
 run_root_stage   "03_rollback_unload"    "Unload AppArmor profile (--unload-only)"       bash "${ROLLBACK_SCRIPT}" --unload-only                           || handle_failure "03_rollback_unload" "$?"
 run_verify_stage "04_verify_post_unload" "Verify fail-closed rc=77 (post-unload)"        "post-unload"                                                     || handle_failure "04_verify_post_unload" "$?"
 run_root_stage   "05_rollback_reload"    "Reload AppArmor profile (--reload)"            bash "${ROLLBACK_SCRIPT}" --reload                                || handle_failure "05_rollback_reload" "$?"
@@ -546,9 +579,13 @@ run_verify_stage "06_verify_post_reload" "Verify recovery after reload (post-rel
 run_root_stage   "07_rollback_remove"    "Remove binary and profile (--remove)"          bash "${ROLLBACK_SCRIPT}" --remove                                || handle_failure "07_rollback_remove" "$?"
 run_verify_stage "08_verify_post_remove" "Verify clean pre-install state (post-remove)"  "post-remove"                                                     || handle_failure "08_verify_post_remove" "$?"
 run_root_stage   "09_install_final"      "Final re-install (install_evo.sh)"             bash "${INSTALL_SCRIPT}" ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"} || handle_failure "09_install_final" "$?"
-run_verify_stage "10_verify_final"       "Final full verification (V01-V09)"             "full"                                                            || handle_failure "10_verify_final" "$?"
+run_verify_stage "10_verify_final"       "Final full verification (V01-V09)${FULL_VERIFY_TAG}" "full"                                                     || handle_failure "10_verify_final" "$?"
 
-FINAL_HOST_STATE="INSTALLED_AND_VERIFIED (全10段階合格・導入済み)"
+if [[ ${DEFER_V07} -eq 1 ]]; then
+  FINAL_HOST_STATE="INSTALLED_WITH_DEFERRED_ITEMS (導入済み・V07延期あり — 全項目検証済みではありません。V07 EVO実証は保守窓等で別途実施必須)"
+else
+  FINAL_HOST_STATE="INSTALLED_AND_VERIFIED (全10段階合格・導入済み)"
+fi
 print_summary
 export_logs_to_user
 exit 0
