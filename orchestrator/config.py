@@ -17,6 +17,7 @@ from orchestrator.models import (
     ExecutionMode,
     ExperimentFreezeConfig,
     FORBIDDEN_PRODUCTION_REPOS,
+    TaskRecord,
 )
 
 
@@ -311,6 +312,85 @@ def compute_freeze_manifest_sha256(manifest: Mapping[str, Any]) -> str:
         ensure_ascii=False,
     ).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
+
+
+def build_registered_tasks_freeze_manifest(
+    freeze_yaml_path: Path,
+    node_paths_file: Path,
+    *,
+    freeze_cfg: ExperimentFreezeConfig,
+    node_paths: Mapping[str, Any],
+    tasks: Sequence[TaskRecord],
+) -> dict[str, Any]:
+    """Assemble the canonical freeze manifest from all registered tasks and freeze inputs.
+
+    The resulting manifest is strictly a function of frozen experiment inputs
+    (all registered tasks in the DB, configs, prompts, rubric, and planned runs)
+    and never depends on CLI invocation options such as ``--task-id`` or the
+    subcommand name (``run`` vs ``backup``).
+    """
+    cp = node_paths["control_plane"]
+    protected_file = Path(cp["protected_paths_file"])
+    mode_key = (
+        "compute_plane_mode_a"
+        if freeze_cfg.execution_mode.value == "MODE_A_EVO"
+        else "compute_plane_mode_b"
+    )
+    compute_cfg = node_paths.get(mode_key) or {}
+    snapshots_dir_raw = compute_cfg.get("snapshots_dir")
+    snapshots_dir = Path(snapshots_dir_raw) if snapshots_dir_raw else None
+
+    sorted_tasks = sorted(tasks, key=lambda t: t.task_id)
+    snapshot_refs: dict[str, Path | str] = {}
+    spec_paths: dict[str, Path] = {}
+    gate_profile_paths: dict[str, Path] = {}
+    planned_runs: list[dict[str, str]] = []
+    for task in sorted_tasks:
+        if snapshots_dir is not None:
+            snap_tar = snapshots_dir / f"{task.task_id}.tar"
+            snapshot_refs[task.task_id] = (
+                snap_tar if snap_tar.is_file() else task.snapshot_sha
+            )
+        else:
+            snapshot_refs[task.task_id] = task.snapshot_sha
+        spec_p = Path(task.spec_path)
+        if spec_p.is_file():
+            spec_paths[task.task_id] = spec_p
+        prof_p = Path(task.gate1_profile_path)
+        if prof_p.is_file():
+            gate_profile_paths[task.task_id] = prof_p
+        for arm in freeze_cfg.arms_enabled:
+            short_arm = arm.value.split("_")[0].lower()
+            planned_runs.append(
+                {
+                    "run_id": f"run-{task.task_id.lower()}-{short_arm}",
+                    "task_id": task.task_id,
+                    "arm": arm.value,
+                }
+            )
+
+    prompt_paths: list[Path] = []
+    if cp.get("prompts_dir"):
+        p_dir = Path(cp["prompts_dir"])
+        if p_dir.is_dir():
+            prompt_paths = sorted(p for p in p_dir.rglob("*") if p.is_file())
+    rubric_paths: list[Path] = []
+    if cp.get("rubric_file"):
+        r_file = Path(cp["rubric_file"])
+        if r_file.is_file():
+            rubric_paths = [r_file]
+
+    return build_freeze_manifest(
+        freeze_yaml_path,
+        protected_file,
+        node_paths_file=node_paths_file,
+        snapshot_refs=snapshot_refs,
+        spec_paths=spec_paths,
+        gate_profile_paths=gate_profile_paths,
+        prompt_template_paths=prompt_paths,
+        rubric_paths=rubric_paths,
+        planned_runs=planned_runs,
+    )
 
 
 def compute_experiment_freeze_sha256(

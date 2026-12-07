@@ -19,7 +19,7 @@
 ### SR-03: `candidates` テーブルにおけるGate 2審査待ち中の中間状態
 * **該当箇所**：`DESIGN.md` 第3節 `candidates.disposition`（5種の最終値のみ定義）および `cloud_reviews.candidate_id REFERENCES candidates(candidate_id)`
 * **根拠**：外部キー制約および `GATE2_REVIEWING` 中のクラッシュ復旧（Reconcile）を成立させるには、Gate 1通過直後・Gate 2応答受信前に `candidates` 行を永続化する必要がある。最終値（`SUPERSEDED` 等）を仮入れすると異常終了時にFN集計を歪める恐れがある。
-* **修正内容**：`candidates.disposition` の `CHECK` 制約に中間状態 `'PENDING_GATE2'`、`candidates.gate2_decision` に `'PENDING'` を追加した。エージェントフェーズ通常完了時には必ず5種の最終値（`SELECTED_FINAL`, `REJECTED_BY_GATE1`, `REJECTED_BY_GATE2`, `DISCARDED_BY_SELECTOR`, `SUPERSEDED`）へ遷移し、`report_generator.py` のFN計算は `REJECTED_BY_GATE2` と `DISCARDED_BY_SELECTOR` のみを対象とするため、評価指標への影響はない。
+* **修正内容**：`candidates.disposition` の `CHECK` 制約に中間状態 `'PENDING_GATE2'`、`candidates.gate2_decision` に `'PENDING'` を追加した。エージェントフェーズ完了時には必ず最終値（当初の5種 `SELECTED_FINAL`, `REJECTED_BY_GATE1`, `REJECTED_BY_GATE2`, `DISCARDED_BY_SELECTOR`, `SUPERSEDED`、および SR-19 で追加した運用失敗終了用の `ABORTED_OPERATIONAL` の計6種）へ遷移し、`report_generator.py` の品質 FN 計算はラン verdict によらず候補の disposition 基準で `REJECTED_BY_GATE2` と `DISCARDED_BY_SELECTOR` のみを対象とする（`ABORTED_OPERATIONAL` は品質 FN へ数えない）ため、評価指標への影響はない（運用失敗時の扱いと G2／G4 間の FN 集計統一の詳細は SR-19 を参照）。
 
 ### SR-04: `IMPLEMENTATION_PLAN.md` Step 4 の `RUNNING` 表記と `runs.state` の整合
 * **該当箇所**：`IMPLEMENTATION_PLAN.md` Step 4（`RUNNING / PENDING の安全復旧`）vs `DESIGN.md` 第3節 `runs.state`（`'QUEUED', 'GENERATING', 'GATE1_VERIFYING', 'GATE2_REVIEWING', 'REFINING', 'COMPLETED_AGENT_PHASE', 'EVALUATED'`）
@@ -154,3 +154,24 @@
   3. **失敗条件と終了コード**：明示指定された環境変数・ファイルが存在しない、空である、または不正形式である場合は `test_step6` と同一の `ValueError` 条件で失敗させ、標準エラーへ `FORBIDDEN_TOKEN_CONFIG_ERROR: ...` を出力して終了コード `25` を返す（既存の起動設定検証エラー `24` と区別する）。
   4. **未設定時の動作**：環境変数・既定ファイルのいずれも存在しない場合（`load_forbidden_leak_tokens()` が `None` を返す場合）は禁止語なし（空タプル）で従来どおり動作する。
 * **同種箇所の走査結果**：本番コード全体で `StrataHTTPClient(` および `RunStateMachine(` を構築する箇所は `orchestrator/main.py` の `run` 分岐内の2か所のみであり、双方に `forbidden_terms` を配線した。
+
+### SR-18: 凍結マニフェストの対象範囲を全登録課題へ固定し `run`／`backup` の組み立て経路を統一（SWARM-ADV-9）
+* **該当箇所**：`orchestrator/config.py`（`build_registered_tasks_freeze_manifest`）、`orchestrator/main.py`（`run`・`backup` サブコマンド）
+* **理由**：従来の `orchestrator/main.py` の `run` は `--task-id` の指定内容（部分集合 vs 全件）に応じて `snapshot_refs`・`spec_paths`・`gate_profile_paths`・`planned_runs` を組み立てていたため、同じ凍結入力でも分割投入と全件投入で `experiment_freeze_sha256` が変化し、レポート集計のハッシュ一致検査やクラッシュ後の引数なし再開で `FREEZE_MISMATCH`（exit 22）を引き起こす問題があった。また `backup` は課題情報を含めない第3の入力からマニフェストを組み立てていたため、`backup` が記録する `freeze_manifest_sha256` が `run` の記録値と一致しない問題があった（SWARM-ADV-9）。
+* **修正内容**：
+  1. **ハッシュ範囲の固定（凍結入力全体・呼び出し方非依存）**：凍結マニフェストは「凍結入力全体の関数」であって呼び出し方に依存しないものとし、`orchestrator/config.py` に共通関数 `build_registered_tasks_freeze_manifest` を追加した。対象課題は `--task-id` の指定にかかわらず常に DB に登録された全課題（`db.list_tasks()`）とし、`--task-id` は `ExperimentScheduler.enqueue_matrix` の投入範囲のみを制御する。
+  2. **`run`／`backup` の組み立て経路統一**：`orchestrator/main.py` の `run` と `backup` の双方で `build_registered_tasks_freeze_manifest` を呼び出すよう統一し、`backup` が記録する `freeze_manifest_sha256` を `run` の記録値と一致させた。マニフェストバージョン（`freeze-manifest-v1`）および正規化・ハッシュ計算方式（`compute_freeze_manifest_sha256`）は変更しない。
+  3. **実行前のハッシュ表示**：`run` は `enqueue_matrix`・`run_all_queued` 実行開始前に `{"event": "run_start", "freeze_sha256": "..."}` を標準出力へ即時出力（`flush=True`）し、完了時の JSON 出力にも `freeze_sha256` を含める。
+  4. **検出力の維持**：凍結入力（freeze 設定・保護パス・node_paths・登録課題のスナップショット／仕様／プロファイル・プロンプト・ルーブリック・計画ラン）が変わった場合は従来どおりハッシュが変化し、既存ラン再開時に `FREEZE_MISMATCH`（exit 22）となる。
+* **同種箇所の走査結果**：本番コード（`orchestrator/`・`scripts/`）における `build_freeze_manifest`・`compute_experiment_freeze_sha256`・`compute_freeze_manifest_sha256` の呼び出し箇所を全件走査し、`orchestrator/main.py` の `run`・`backup` 以外の箇所（`orchestrator/config.py` 内部定義、`orchestrator/backup_bundle.py` のバンドル作成・検証ハッシュ計算）に呼び出し方依存の入力が残らないことを確認した。
+
+### SR-19: ラン完了時の残存 `PENDING_GATE2` 候補の最終値化（`ABORTED_OPERATIONAL`）と G2／G4 間 FN 集計規則の統一（SWARM-ADV-10）
+* **該当箇所**：`orchestrator/state_machine.py`（`_finalize`）、`orchestrator/models.py`（`CandidateDisposition`）、`state/schema.sql`（`candidates.disposition` の `CHECK` 制約）、`scripts/report_generator.py`（`compute_split_report`・`METRIC_DEFINITIONS`・`render_markdown_report`）、SR-03
+* **理由**：
+  1. 従来、`orchestrator/state_machine.py` の Gate 2 経路（再開経路・通常経路）および例外経路・G4 並列スロット異常終了経路が `BLOCKED_EXTERNAL`／`TIMEOUT`／`RESOURCE_ABORTED` 等で `_finalize` を呼ぶ際、`PENDING_GATE2` の候補を更新しないまま `COMPLETED_AGENT_PHASE` へ遷移しており、SR-03 の「完了時に中間状態を残さない」宣言に反していた。
+  2. 残存 `PENDING_GATE2` 候補の最終値化にあたり、品質判定による却下（`REJECTED_BY_GATE2`, `DISCARDED_BY_SELECTOR`）と運用中断による未決着（`ABORTED_OPERATIONAL`）の集計境界を G2／G4 間で明確に統一する必要がある。なお、CG-06 の確定規則により、`EXHAUSTED`（反復を使い切った終了）等のラン内で実際に品質判定を受けた候補（`REJECTED_BY_GATE2`, `DISCARDED_BY_SELECTOR`）はラン verdict によらず品質 FN として集計する（ラン単位の verdict で一律除外はしない）。
+* **修正内容**：
+  1. **運用失敗終了用の最終値 `ABORTED_OPERATIONAL` の追加**：品質理由の却下（`REJECTED_BY_GATE1`, `REJECTED_BY_GATE2`, `DISCARDED_BY_SELECTOR`）や次イテレーション置換（`SUPERSEDED`）と混同しないよう、`CandidateDisposition`（`orchestrator/models.py`）および `state/schema.sql` の `candidates.disposition` `CHECK` 制約に第6の最終値 `ABORTED_OPERATIONAL` を追加した。`orchestrator/evaluator.py` の `EVALUABLE_DISPOSITIONS` および `scripts/report_generator.py` の `FN_ELIGIBLE_DISPOSITIONS` には含めない。
+  2. **完了境界（`_finalize`）でのみ遷移**：`RunStateMachine.execute_run` 内の `_finalize` において、`RunState.COMPLETED_AGENT_PHASE` をコミットする直前にのみ、当該ランの残存 `PENDING_GATE2` 候補をすべて `ABORTED_OPERATIONAL` へ遷移させる（`gate2_decision` が `'PENDING'` のままの場合は `'ERROR'` へ更新し、既存の `'ERROR'`・`'STALE_HASH'` や既記録の `rejection_reason` は保持する）。遷移は完了時点（`_finalize`）でのみ行い、再開可能な中間状態（`GATE1_VERIFYING`, `GATE2_REVIEWING`, `REFINING` や `_finalize` 到達前のクラッシュ）では `PENDING_GATE2` を変更しないため、`reconcile_on_startup` による Gate 2 再接続経路は維持される。
+  3. **G2／G4 統一 FN 集計規則（候補 disposition 基準）と加算的な運用失敗別枠集計**：`scripts/report_generator.py` の `compute_split_report` では、候補の `disposition` に基づく同一規則を G2／G4 を含む全アームへ適用する。品質 disposition（`REJECTED_BY_GATE2`, `DISCARDED_BY_SELECTOR`）の Gate 1 通過候補はランの `agent_verdict` によらず従来どおり品質 FN 系（`rejected_gate1_passed_candidates`, `excessive_rejection_candidate_count`／`fn_candidate_count`, `excessive_rejection_rate_candidate`, `lost_solution_run_count`／`fn_run_count`, `lost_solution_run_rate`）へ数え、`ABORTED_OPERATIONAL` 候補は品質 FN へ数えない。あわせて、`ABORTED_OPERATIONAL` 候補および運用失敗 verdict（`EXHAUSTED`, `TIMEOUT`, `RESOURCE_ABORTED`, `BLOCKED_EXTERNAL`）のランについては、品質 FN 系の数値を変えない独立・加算的な別枠フィールド（`operational_failure_candidate_count`, `operational_failure_aborted_candidate_count`, `operational_failure_evaluated_pass_candidate_count`, `operational_failure_lost_solution_run_count`）へ集計し、Markdown レポートの運用失敗テーブルにも表示する。
+* **留意点**：SR-12 と同様、`state/schema.sql` の `CHECK` 制約拡張は `CREATE TABLE IF NOT EXISTS` で適用されるため、旧スキーマで作成済みの DB には自動反映されない。実ランの DB は新スキーマで新規作成される前提とする。

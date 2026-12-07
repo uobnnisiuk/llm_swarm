@@ -16,7 +16,7 @@ from orchestrator.backup_bundle import (
 )
 from orchestrator.cloud_review_client import CloudReviewClient, GitHubCLITransport
 from orchestrator.config import (
-    build_freeze_manifest,
+    build_registered_tasks_freeze_manifest,
     compute_freeze_manifest_sha256,
     load_experiment_freeze,
     load_node_paths,
@@ -292,11 +292,12 @@ def cli_main(argv: list[str] | None = None) -> int:
                 print(json.dumps(backup_mgr.get_backup_status().to_dict(), indent=2))
                 return 0
             sync.verify_integrity_fail_closed()
-            protected_file = Path(cp["protected_paths_file"])
-            freeze_manifest = build_freeze_manifest(
+            freeze_manifest = build_registered_tasks_freeze_manifest(
                 args.freeze_config,
-                protected_file,
-                node_paths_file=args.node_paths,
+                args.node_paths,
+                freeze_cfg=freeze_cfg,
+                node_paths=node_paths,
+                tasks=db.list_tasks(),
             )
             result = backup_mgr.create_and_transfer_bundle(
                 freeze_manifest=freeze_manifest,
@@ -329,57 +330,12 @@ def cli_main(argv: list[str] | None = None) -> int:
                 else "compute_plane_mode_b"
             )
             compute_cfg = node_paths[mode_key]
-            snapshots_dir = Path(compute_cfg["snapshots_dir"])
-            tasks_by_id = {t.task_id: t for t in db.list_tasks()}
-            target_task_ids = (
-                list(args.task_id) if args.task_id else sorted(tasks_by_id.keys())
-            )
-            snapshot_refs: dict[str, Path | str] = {}
-            spec_paths: dict[str, Path] = {}
-            gate_profile_paths: dict[str, Path] = {}
-            planned_runs: list[dict[str, str]] = []
-            for tid in target_task_ids:
-                task = tasks_by_id.get(tid)
-                if task is not None:
-                    snap_tar = snapshots_dir / f"{task.task_id}.tar"
-                    snapshot_refs[task.task_id] = (
-                        snap_tar if snap_tar.is_file() else task.snapshot_sha
-                    )
-                    spec_p = Path(task.spec_path)
-                    if spec_p.is_file():
-                        spec_paths[task.task_id] = spec_p
-                    prof_p = Path(task.gate1_profile_path)
-                    if prof_p.is_file():
-                        gate_profile_paths[task.task_id] = prof_p
-                for arm in freeze_cfg.arms_enabled:
-                    short_arm = arm.value.split("_")[0].lower()
-                    planned_runs.append(
-                        {
-                            "run_id": f"run-{tid.lower()}-{short_arm}",
-                            "task_id": tid,
-                            "arm": arm.value,
-                        }
-                    )
-            prompt_paths: list[Path] = []
-            if cp.get("prompts_dir"):
-                p_dir = Path(cp["prompts_dir"])
-                if p_dir.is_dir():
-                    prompt_paths = sorted(p for p in p_dir.rglob("*") if p.is_file())
-            rubric_paths: list[Path] = []
-            if cp.get("rubric_file"):
-                r_file = Path(cp["rubric_file"])
-                if r_file.is_file():
-                    rubric_paths = [r_file]
-            freeze_manifest = build_freeze_manifest(
+            freeze_manifest = build_registered_tasks_freeze_manifest(
                 args.freeze_config,
-                protected_file,
-                node_paths_file=args.node_paths,
-                snapshot_refs=snapshot_refs,
-                spec_paths=spec_paths,
-                gate_profile_paths=gate_profile_paths,
-                prompt_template_paths=prompt_paths,
-                rubric_paths=rubric_paths,
-                planned_runs=planned_runs,
+                args.node_paths,
+                freeze_cfg=freeze_cfg,
+                node_paths=node_paths,
+                tasks=db.list_tasks(),
             )
             freeze_sha = compute_freeze_manifest_sha256(freeze_manifest)
             backend = create_execution_backend(
@@ -427,12 +383,19 @@ def cli_main(argv: list[str] | None = None) -> int:
                 freeze_sha256=freeze_sha,
                 state_machine=sm,
             )
+            print(
+                json.dumps({"event": "run_start", "freeze_sha256": freeze_sha}),
+                flush=True,
+            )
             if args.task_id:
                 sched.enqueue_matrix(args.task_id)
             done = sched.run_all_queued()
             print(
                 json.dumps(
-                    {"completed_runs": [r.run_id for r in done]},
+                    {
+                        "freeze_sha256": freeze_sha,
+                        "completed_runs": [r.run_id for r in done],
+                    },
                     indent=2,
                 )
             )
