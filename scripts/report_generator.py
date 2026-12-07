@@ -54,14 +54,19 @@ METRIC_DEFINITIONS: dict[str, str] = {
     "excessive_rejection_rate_candidate": (
         "過剰棄却率 (Excessive Rejection Rate, candidate-level) = independent PASS / independently "
         "evaluated eligible rejected candidates (Gate 1 passed and REJECTED_BY_GATE2 or "
-        "DISCARDED_BY_SELECTOR). Unevaluated candidates are excluded from numerator and "
-        "denominator and tracked separately in evaluation coverage. Distinct from classical FNR."
+        "DISCARDED_BY_SELECTOR, regardless of run verdict; ABORTED_OPERATIONAL candidates are "
+        "excluded uniformly across G2/G4 and tracked separately in additive operational_failure_* "
+        "fields per SR-19). Unevaluated candidates are excluded from numerator and denominator and "
+        "tracked separately in evaluation coverage. Distinct from classical FNR."
     ),
     "lost_solution_run_rate": (
         "失われた解ラン率 (Lost-Solution Run Rate) = completed runs that had an independently "
-        "PASSing eligible rejected candidate AND did NOT achieve an independent PASS on their "
-        "final selected candidate (either no selection or final selected candidate independently "
-        "FAILed) / completed runs."
+        "PASSing eligible rejected candidate (REJECTED_BY_GATE2 or DISCARDED_BY_SELECTOR, "
+        "regardless of run verdict; excluding ABORTED_OPERATIONAL per SR-19) AND did NOT achieve "
+        "an independent PASS on their final selected candidate (either no selection or final "
+        "selected candidate independently FAILed) / completed runs. Operational-failure runs and "
+        "ABORTED_OPERATIONAL candidates are additionally summarized in independent, additive "
+        "operational_failure_* fields without altering quality FN counts (SR-19)."
     ),
     "slot_request_sec_total": (
         "スロット秒 (Slot-Seconds; stored in gpu_occupancy_sec) = sum of per-slot inference "
@@ -181,6 +186,10 @@ def compute_split_report(
         evaluated_rejected_count = 0
         unevaluated_rejected_count = 0
         lost_solution_run_count = 0
+        op_failure_candidate_count = 0
+        op_failure_aborted_candidate_count = 0
+        op_failure_evaluated_pass_candidate_count = 0
+        op_failure_lost_solution_run_count = 0
 
         wall_sum = 0.0
         slot_sec_sum = 0.0
@@ -254,11 +263,25 @@ def compute_split_report(
                 weighted_value_sum += task.difficulty_weight * rubric_sum
                 rubric_scored_runs += 1
 
-            # G1 & G2: Restrict Excessive Rejection Rate to independently evaluated eligible rejected
-            # candidates; count Lost-Solution Run ONLY when final selection did NOT independently PASS.
+            # G1, G2 & SR-19: Apply a uniform candidate-disposition rule across G2/G4.
+            # Quality-rejected dispositions (REJECTED_BY_GATE2, DISCARDED_BY_SELECTOR) are always
+            # counted in quality FN metrics regardless of run verdict, whereas ABORTED_OPERATIONAL
+            # candidates are excluded from quality FN. Operational-failure runs and
+            # ABORTED_OPERATIONAL candidates are additionally summarized in independent, additive
+            # operational_failure_* fields without altering quality FN counts.
+            is_op_failure_run = run.agent_verdict in OPERATIONAL_FAILURE_VERDICTS
             run_cands = db.list_candidates_for_run(run.run_id)
             run_had_passing_rejected = False
+            run_had_op_failure_passing = False
             for c in run_cands:
+                if c.disposition == CandidateDisposition.ABORTED_OPERATIONAL.value:
+                    op_failure_aborted_candidate_count += 1
+                if is_op_failure_run and c.gate1_passed == 1:
+                    op_failure_candidate_count += 1
+                    cev = evals_by_cand.get(c.candidate_id)
+                    if cev is not None and cev.independent_verdict == "PASS":
+                        op_failure_evaluated_pass_candidate_count += 1
+                        run_had_op_failure_passing = True
                 if c.gate1_passed == 1 and c.disposition in FN_ELIGIBLE_DISPOSITIONS:
                     rejected_gate1_passed_total += 1
                     cev = evals_by_cand.get(c.candidate_id)
@@ -269,6 +292,9 @@ def compute_split_report(
                             run_had_passing_rejected = True
                     else:
                         unevaluated_rejected_count += 1
+
+            if is_op_failure_run and run_had_op_failure_passing:
+                op_failure_lost_solution_run_count += 1
 
             final_confirmed_non_pass = (run.selected_candidate_id is None) or sel_failed
             if run_had_passing_rejected and final_confirmed_non_pass:
@@ -309,6 +335,10 @@ def compute_split_report(
             "freeze_hash_mismatch_count": arm_mismatch_count,
             "operational_failure_count": len(arm_op_failure_runs),
             "operational_failure_breakdown": op_failure_breakdown,
+            "operational_failure_candidate_count": op_failure_candidate_count,
+            "operational_failure_aborted_candidate_count": op_failure_aborted_candidate_count,
+            "operational_failure_evaluated_pass_candidate_count": op_failure_evaluated_pass_candidate_count,
+            "operational_failure_lost_solution_run_count": op_failure_lost_solution_run_count,
             "independent_pass_count": independent_passes,
             "independent_pass_rate": round(independent_passes / planned_per_arm, 4)
             if planned_per_arm
@@ -476,14 +506,17 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             "",
             "## Missing, Excluded & Operational Failure Runs (Separate Accounting)",
             "",
-            "| Arm | Missing vs Planned | Incomplete (Excluded) | Freeze Hash Mismatch (Excluded) | Operational Failures |",
-            "| :--- | :---: | :---: | :---: | :---: |",
+            "- **Operational Failure Accounting (Additive)**: summarizes operational-failure runs (`EXHAUSTED`, `TIMEOUT`, `RESOURCE_ABORTED`, `BLOCKED_EXTERNAL`) and `ABORTED_OPERATIONAL` candidates independently without altering quality FN counts; quality dispositions (`REJECTED_BY_GATE2`, `DISCARDED_BY_SELECTOR`) remain counted in Quality & Error Rates regardless of run verdict, while `ABORTED_OPERATIONAL` is excluded from quality FN (SR-19).",
+            "",
+            "| Arm | Missing vs Planned | Incomplete (Excluded) | Freeze Hash Mismatch (Excluded) | Operational Failures | Op-Failure Candidates (Aborted / G1-Pass) |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: |",
         ]
     )
     for arm_name, data in report["arms"].items():
         lines.append(
             f"| `{arm_name}` | {data['missing_run_count']} | {data['incomplete_run_count']} | "
-            f"{data['freeze_hash_mismatch_count']} | {data['operational_failure_count']} |"
+            f"{data['freeze_hash_mismatch_count']} | {data['operational_failure_count']} | "
+            f"{data['operational_failure_aborted_candidate_count']}/{data['operational_failure_candidate_count']} |"
         )
 
     lines.extend(

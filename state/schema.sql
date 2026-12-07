@@ -1,5 +1,5 @@
 -- Autonomous Multi-Agent Swarm Phase 1 - Canonical SQLite Schema
--- Reference: DESIGN.md Section 3, docs/SPEC_RECONCILIATION.md (SR-01, SR-03, SR-05)
+-- Reference: DESIGN.md Section 3, docs/SPEC_RECONCILIATION.md (SR-01, SR-03, SR-05, SR-12, SR-19)
 
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = FULL;
@@ -82,7 +82,8 @@ CREATE TABLE IF NOT EXISTS candidates (
         'REJECTED_BY_GATE1',                -- Rejected by mechanical verification
         'REJECTED_BY_GATE2',                -- Rejected by cloud review (primary FN target)
         'DISCARDED_BY_SELECTOR',            -- Discarded by G3/G4 parallel selector (FN target)
-        'SUPERSEDED'                        -- Replaced by a later iteration
+        'SUPERSEDED',                       -- Replaced by a later iteration
+        'ABORTED_OPERATIONAL'               -- Run finalized by operational failure before Gate 2 decision (SR-19)
     )),
     rejection_reason TEXT,
     created_at TEXT NOT NULL,

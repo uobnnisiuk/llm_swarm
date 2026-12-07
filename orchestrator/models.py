@@ -76,6 +76,7 @@ class CandidateDisposition(str, Enum):
     REJECTED_BY_GATE2 = "REJECTED_BY_GATE2"
     DISCARDED_BY_SELECTOR = "DISCARDED_BY_SELECTOR"
     SUPERSEDED = "SUPERSEDED"
+    ABORTED_OPERATIONAL = "ABORTED_OPERATIONAL"
 
 
 class ExecutionMode(str, Enum):
