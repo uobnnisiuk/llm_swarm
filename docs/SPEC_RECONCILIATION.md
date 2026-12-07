@@ -132,3 +132,15 @@
   * **選択肢 (ii)（DB スキーマへの呼び出し単位カバレッジ列の追加）**：`runs` テーブルの schema 変更および既存マイグレーション／参照箇所への波及が大きく、Stage A 凍結前の変更範囲を超えるため不採用とした。
 * **元の設計へ戻す条件**：全経路（ローカルおよび全クラウドレビュー経路）で usage 取得が保証され、欠測と実測 `0` を区別する必要が無くなった場合に、`DESIGN.md` L130-133 の `INTEGER NOT NULL DEFAULT 0` へ戻すことができる。
 * **留意点（再開をまたいだ内訳カウンタの限界）**：既存の `runs` テーブル行には呼び出し単位の欠測内訳列を持たないため、クラッシュ等からの再開時に「保存済みトークン値がある過去呼び出しは usage あり」とは仮定せず、`*_usage_calls` / `*_usage_missing` カウンタは当該プロセスで観測した呼び出しのみを数える。再開をまたいだ完全な呼び出し履歴は監査ログ（`audit/<run_id>.jsonl`）を参照する。
+
+### SR-16: Mode B ローカルコンテナの実行ユーザー指定（`--user`）と Gate 1 クリーン木後片付け失敗の運用分類（SWARM-ADV-5 残存）
+* **該当箇所**：`orchestrator/execution_backend.py`（`LocalContainerBackend.build_command`・`RemoteSSHContainerBackend.build_command`）、`orchestrator/gate1_runner.py`（`Gate1Runner.run` のクリーン木 `swarm_gate1_clean_` 後片付け）、SR-11（SWARM-ADV-5）
+* **理由**：`Gate1Runner.run` はクリーン木を `tempfile.TemporaryDirectory(prefix="swarm_gate1_clean_")` 内に構築し、ローカル実行（Mode B 等）ではコンテナの `/workspace` に rw マウントする。従来は `--user` を渡していなかったため、rootful ランタイム＋既定ユーザー `root` のイメージではビルド成果物（`bin/`・`obj/` 等）が uid 0 で生成され、`with` ブロック脱出時の後片付けで非 root オーケストレータが `PermissionError` を送出してラン全体が落ちる残存不具合があった（SWARM-ADV-5 残存）。
+* **修正内容**：
+  1. **ローカルコンテナの実行ユーザー前提（根本対策）**：`LocalContainerBackend.build_command` において、`resolve_host_paths=True`（ローカル実行）かつ POSIX 環境（`os.getuid`／`os.getgid` が利用可能）の場合に限り、`argv` の `run` の直後に `--user <uid>:<gid>` を付与し、ローカルコンテナをオーケストレータと同一の uid:gid で実行する。本前提は rootful ランタイムだけでなく、rootless ランタイムおよび root で動作するオーケストレータでも同等に成立する。
+  2. **リモート経路へ `--user` を渡さない理由**：`resolve_host_paths=False`（`RemoteSSHContainerBackend` のリモート SSH 経由実行）では `--user` を付与しない。リモート側の uid は計算ノード側のユーザーに対応するため、制御ノードの uid:gid をそのまま計算ノード側コンテナへ渡す根拠がなく、Mode A の経路（rsync で引き戻し）は従来どおり変更しない。
+  3. **後片付け失敗の分類（防御層）**：`Gate1Runner.run` の本体を `_run_impl` へ改名し、薄いラッパである `run` で `swarm_gate1_clean_` をパス（`exc.filename`／`exc.filename2`）または文字列表現に含む `PermissionError`／`OSError` のみを捕捉する。後片付け失敗を `ignore_errors` 等で握りつぶさず、運用上の失敗として `Gate1Result(passed=False, exit_code=2, failed_step="clean_tree_cleanup", termination_category="non_zero_exit", duration_sec=0.0, peak_rss_mib=None, error_summary="[GATE1_FAIL:CLEAN_TREE_CLEANUP_FAILED] ...", error_hash=compute_error_hash("clean_tree_cleanup", 2, error_summary, ""))` を返してランを継続可能とする。`swarm_gate1_clean_` を含まない `OSError` は従来どおり伝播させる。
+* **同種箇所の走査結果**：
+  * `orchestrator/evaluator.py` の `rmtree`（L166・L739）は同一ユーザーで作成する一時木を対象としており、コンテナ経由の生成物は本修正の `--user` が効くバックエンドを通るため整合する。
+  * `orchestrator/sync_backup.py`、`orchestrator/backup_bundle.py`、`orchestrator/state_machine.py` の `rmtree` はいずれも同一ユーザーのローカルファイルのみを対象としており、他 uid の生成物を削除する本問題には当たらない。
+* **留意点**：本修正の自動試験はコマンド組み立て検証および `TemporaryDirectory.cleanup` への例外注入によるオフライン検証で確認しており、実 Docker ランタイムおよび実 .NET SDK コンテナ環境での動作確認は AT-06／実機受入試験の範囲であり未確認である。

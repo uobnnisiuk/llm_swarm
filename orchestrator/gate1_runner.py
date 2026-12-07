@@ -322,6 +322,21 @@ def compute_error_hash(step_name: str, exit_code: int, stderr: str, stdout: str)
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
 
 
+def _is_clean_tree_cleanup_error(exc: OSError) -> bool:
+    """Return True if an OSError originates from swarm_gate1_clean_ temporary tree cleanup."""
+    marker = "swarm_gate1_clean_"
+    for attr in (exc.filename, exc.filename2):
+        if attr is not None:
+            text = (
+                attr.decode("utf-8", errors="replace")
+                if isinstance(attr, bytes)
+                else str(attr)
+            )
+            if marker in text:
+                return True
+    return marker in str(exc)
+
+
 class Gate1Runner:
     """Runs protected path check FIRST, then executes Gate 1 CI profile deterministically."""
 
@@ -350,6 +365,45 @@ class Gate1Runner:
         self.allowed_networks = normalized_networks
 
     def run(
+        self,
+        workdir: Path,
+        profile_path: Path,
+        *,
+        step_timeout_sec: float | None = None,
+        run_deadline_monotonic: float | None = None,
+        run_budget_sec: float | None = None,
+        base_sha: str | None = None,
+        patch_text: str | None = None,
+    ) -> Gate1Result:
+        try:
+            return self._run_impl(
+                workdir,
+                profile_path,
+                step_timeout_sec=step_timeout_sec,
+                run_deadline_monotonic=run_deadline_monotonic,
+                run_budget_sec=run_budget_sec,
+                base_sha=base_sha,
+                patch_text=patch_text,
+            )
+        except OSError as exc:
+            if not _is_clean_tree_cleanup_error(exc):
+                raise
+            msg = (
+                "[GATE1_FAIL:CLEAN_TREE_CLEANUP_FAILED] "
+                f"Clean tree cleanup failed and was classified as an operational failure: {exc}"
+            )
+            return Gate1Result(
+                passed=False,
+                exit_code=2,
+                duration_sec=0.0,
+                peak_rss_mib=None,
+                failed_step="clean_tree_cleanup",
+                error_hash=compute_error_hash("clean_tree_cleanup", 2, msg, ""),
+                error_summary=msg,
+                termination_category="non_zero_exit",
+            )
+
+    def _run_impl(
         self,
         workdir: Path,
         profile_path: Path,

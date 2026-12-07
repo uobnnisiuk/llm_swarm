@@ -301,6 +301,8 @@ class LocalContainerBackend(ExecutionBackend):
             cache_mount = PurePosixPath(str(cache_dir)).as_posix() if cache_dir is not None else None
 
         argv: list[str] = [self.runtime, "run"]
+        if resolve_host_paths and hasattr(os, "getuid") and hasattr(os, "getgid"):
+            argv.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
         if container_name:
             argv.extend(["--name", container_name])
         else:
