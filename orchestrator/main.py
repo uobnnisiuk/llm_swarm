@@ -31,6 +31,7 @@ from orchestrator.evaluator import (
 )
 from orchestrator.execution_backend import LocalSubprocessBackend, create_execution_backend
 from orchestrator.gate1_runner import Gate1Runner
+from orchestrator.leak_tokens import load_forbidden_leak_tokens
 from orchestrator.llm_client import StrataHTTPClient
 from orchestrator.models import ExecutionMode, ExperimentFreezeConfig, RunState
 from orchestrator.scheduler import (
@@ -315,6 +316,12 @@ def cli_main(argv: list[str] | None = None) -> int:
 
         if args.command == "run":
             db.initialize()
+            try:
+                tokens = load_forbidden_leak_tokens()
+            except ValueError as exc:
+                print(f"FORBIDDEN_TOKEN_CONFIG_ERROR: {exc}", file=sys.stderr)
+                return 25
+            forbidden_terms = tuple(tokens or ())
             protected_file = Path(cp["protected_paths_file"])
             mode_key = (
                 "compute_plane_mode_a"
@@ -391,6 +398,7 @@ def cli_main(argv: list[str] | None = None) -> int:
             llm = StrataHTTPClient(
                 endpoint=str(mode_a_cfg["strata_endpoint"]),
                 model_id=str(mode_a_cfg.get("strata_model_id", "qwen4-35b-a3b-q4_k_m")),
+                forbidden_terms=forbidden_terms,
             )
             cloud_client = None
             if gw.get("isolated_github_repo"):
@@ -410,6 +418,7 @@ def cli_main(argv: list[str] | None = None) -> int:
                 workdirs_root=Path(compute_cfg["workdirs_root"]),
                 snapshots_dir=Path(compute_cfg["snapshots_dir"]),
                 cloud_client=cloud_client,
+                forbidden_terms=forbidden_terms,
             )
             sched = ExperimentScheduler(
                 db=db,

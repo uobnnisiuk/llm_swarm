@@ -144,3 +144,13 @@
   * `orchestrator/evaluator.py` の `rmtree`（L166・L739）は同一ユーザーで作成する一時木を対象としており、コンテナ経由の生成物は本修正の `--user` が効くバックエンドを通るため整合する。
   * `orchestrator/sync_backup.py`、`orchestrator/backup_bundle.py`、`orchestrator/state_machine.py` の `rmtree` はいずれも同一ユーザーのローカルファイルのみを対象としており、他 uid の生成物を削除する本問題には当たらない。
 * **留意点**：本修正の自動試験はコマンド組み立て検証および `TemporaryDirectory.cleanup` への例外注入によるオフライン検証で確認しており、実 Docker ランタイムおよび実 .NET SDK コンテナ環境での動作確認は AT-06／実機受入試験の範囲であり未確認である。
+
+### SR-17: CLI `run` 経路への生成プロンプト禁止語（`forbidden_terms`）読み込み配線（SWARM-ADV-11）
+* **該当箇所**：`orchestrator/main.py`（`run` サブコマンド）、`orchestrator/leak_tokens.py`、`tests/test_step6_syntax_and_at01_audit.py`、`orchestrator/llm_client.py`（`StrataHTTPClient`）、`orchestrator/state_machine.py`（`RunStateMachine`）
+* **理由**：`StrataHTTPClient` および `RunStateMachine` の最終プロンプト漏洩検査は `forbidden_terms` が設定されている場合にのみ動作するが、従来 `orchestrator/main.py` の `run` 経路は両者を `forbidden_terms` 未指定（既定の空タプル）で構築しており、非公開設定の読み込み実装も `tests/test_step6_syntax_and_at01_audit.py` にのみ存在していた（SWARM-ADV-11）。
+* **修正内容**：
+  1. **読み込みロジックの一本化**：`tests/test_step6_syntax_and_at01_audit.py` にあった非公開設定読み込みロジック（環境変数 `SWARM_FORBIDDEN_LEAK_TOKENS`／`SWARM_FORBIDDEN_LEAK_TOKENS_FILE` および既定パス `~/.config/swarm-phase1/forbidden_leak_tokens.{yaml,yml,txt}`）を本番モジュール `orchestrator/leak_tokens.py`（`load_forbidden_leak_tokens`）へ移し、`tests/test_step6_syntax_and_at01_audit.py` も同一実装を import して利用するよう統一した。
+  2. **`run` 経路への配線**：`orchestrator/main.py` の `run` 分岐先頭（`db.initialize()` 直後）で `load_forbidden_leak_tokens()` を呼び、取得した禁止語を `forbidden_terms=tuple(tokens or ())` として `StrataHTTPClient` と `RunStateMachine` の双方へ渡す。
+  3. **失敗条件と終了コード**：明示指定された環境変数・ファイルが存在しない、空である、または不正形式である場合は `test_step6` と同一の `ValueError` 条件で失敗させ、標準エラーへ `FORBIDDEN_TOKEN_CONFIG_ERROR: ...` を出力して終了コード `25` を返す（既存の起動設定検証エラー `24` と区別する）。
+  4. **未設定時の動作**：環境変数・既定ファイルのいずれも存在しない場合（`load_forbidden_leak_tokens()` が `None` を返す場合）は禁止語なし（空タプル）で従来どおり動作する。
+* **同種箇所の走査結果**：本番コード全体で `StrataHTTPClient(` および `RunStateMachine(` を構築する箇所は `orchestrator/main.py` の `run` 分岐内の2か所のみであり、双方に `forbidden_terms` を配線した。
