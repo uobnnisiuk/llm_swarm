@@ -20,7 +20,7 @@
 set -euo pipefail
 
 # Pinned SHA-256 of phase3/MANIFEST.sha256 (updated whenever any Phase 3 artifact changes)
-EXPECTED_MANIFEST_SHA256="78c858fe26ad9ad752e4d80b789ecd164f3b831455d4370b0ec6e93aa76dd9de"
+EXPECTED_MANIFEST_SHA256="a2120012e35f8cc8ff5594b1a4e199b1550bac49a6b7938d11d6f12f29bf19e7"
 
 SRC_DIR=""
 STAGE_DIR=""

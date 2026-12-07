@@ -227,14 +227,18 @@ export_logs_to_user() {
   local user_dest="${SAVE_LOGS_TO%/}/phase3_evo_run_${RUN_TS}"
   # Flush tee output briefly before archiving
   sleep 0.2
+  local detach_prefix=()
+  if command -v setsid >/dev/null 2>&1; then
+    detach_prefix=(setsid -w)
+  fi
   if command -v runuser >/dev/null 2>&1; then
-    if tar -C "${LOG_DIR}" -cf - . 2>/dev/null | runuser -u "${VERIFY_USER}" -- sh -c 'mkdir -p "$1" && tar -C "$1" -xf -' _ "${user_dest}" 2>/dev/null; then
+    if tar -C "${LOG_DIR}" -cf - . 2>/dev/null | ${detach_prefix[@]+"${detach_prefix[@]}"} runuser -u "${VERIFY_USER}" -- sh -c 'mkdir -p "$1" && tar -C "$1" -xf -' _ "${user_dest}" 2>/dev/null; then
       echo "[run_phase3_evo] Logs exported (as ${VERIFY_USER}) to: ${user_dest}"
     else
       echo "[run_phase3_evo][WARN] Failed to export logs to ${user_dest} as ${VERIFY_USER}" >&2
     fi
   elif command -v sudo >/dev/null 2>&1; then
-    if tar -C "${LOG_DIR}" -cf - . 2>/dev/null | sudo -u "${VERIFY_USER}" sh -c 'mkdir -p "$1" && tar -C "$1" -xf -' _ "${user_dest}" 2>/dev/null; then
+    if tar -C "${LOG_DIR}" -cf - . 2>/dev/null | ${detach_prefix[@]+"${detach_prefix[@]}"} sudo -u "${VERIFY_USER}" sh -c 'mkdir -p "$1" && tar -C "$1" -xf -' _ "${user_dest}" 2>/dev/null; then
       echo "[run_phase3_evo] Logs exported (as ${VERIFY_USER}) to: ${user_dest}"
     else
       echo "[run_phase3_evo][WARN] Failed to export logs to ${user_dest} as ${VERIFY_USER}" >&2
@@ -376,14 +380,29 @@ run_verify_stage() {
     verify_env+=("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${VERIFY_UID}/bus")
   fi
 
+  # SWARM-ADV-16: Detach unprivileged verification stage from root's controlling terminal
+  # via setsid -w + </dev/null. If setsid is unavailable, fail-closed unless legacy_tiocsti=0.
+  local detach_prefix=()
+  if command -v setsid >/dev/null 2>&1; then
+    detach_prefix=(setsid -w)
+  else
+    local tiocsti_val
+    tiocsti_val="$(sysctl -n dev.tty.legacy_tiocsti 2>/dev/null || echo "UNAVAILABLE")"
+    if [[ "${tiocsti_val}" != "0" ]]; then
+      err "setsid is unavailable and dev.tty.legacy_tiocsti='${tiocsti_val}' (expected 0); refusing to run unprivileged verification on root controlling terminal (SWARM-ADV-16)."
+      record_stage "${stage_id}" "FAIL" "1" "0" "${stage_log}" "${desc}"
+      return 1
+    fi
+  fi
+
   local rc=0
   if command -v runuser >/dev/null 2>&1; then
-    runuser -u "${VERIFY_USER}" -- env "${verify_env[@]}" \
-      bash "${VERIFY_SCRIPT}" ${VERIFY_COMMON_ARGS[@]+"${VERIFY_COMMON_ARGS[@]}"} --mode "${mode}" --log /dev/null 2>&1 | tee "${stage_log}"
+    ${detach_prefix[@]+"${detach_prefix[@]}"} runuser -u "${VERIFY_USER}" -- env "${verify_env[@]}" \
+      bash "${VERIFY_SCRIPT}" ${VERIFY_COMMON_ARGS[@]+"${VERIFY_COMMON_ARGS[@]}"} --mode "${mode}" --log /dev/null </dev/null 2>&1 | tee "${stage_log}"
     rc=${PIPESTATUS[0]}
   elif command -v sudo >/dev/null 2>&1; then
-    sudo -u "${VERIFY_USER}" env "${verify_env[@]}" \
-      bash "${VERIFY_SCRIPT}" ${VERIFY_COMMON_ARGS[@]+"${VERIFY_COMMON_ARGS[@]}"} --mode "${mode}" --log /dev/null 2>&1 | tee "${stage_log}"
+    ${detach_prefix[@]+"${detach_prefix[@]}"} sudo -u "${VERIFY_USER}" env "${verify_env[@]}" \
+      bash "${VERIFY_SCRIPT}" ${VERIFY_COMMON_ARGS[@]+"${VERIFY_COMMON_ARGS[@]}"} --mode "${mode}" --log /dev/null </dev/null 2>&1 | tee "${stage_log}"
     rc=${PIPESTATUS[0]}
   else
     err "Neither 'runuser' nor 'sudo' is available to drop privileges to '${VERIFY_USER}'."
@@ -410,6 +429,7 @@ handle_failure() {
     return 0
   fi
   IN_CLEANUP=1
+  trap '' HUP PIPE
 
   err "Stopping orchestration at stage '${failed_stage}' (rc=${failed_rc})."
 
@@ -469,11 +489,23 @@ handle_failure() {
 
 on_signal() {
   local sig="$1"
+  local sig_rc=130
+  case "${sig}" in
+    HUP)  sig_rc=129 ;;
+    INT)  sig_rc=130 ;;
+    TERM) sig_rc=143 ;;
+  esac
   INTERRUPTED=1
+  trap '' HUP PIPE
+  # On SIGHUP the controlling terminal / tee pipe may be closed; write directly to SUMMARY_LOG
+  if [[ "${sig}" == "HUP" ]]; then
+    exec >> "${SUMMARY_LOG}" 2>&1
+  fi
   err "Received signal ${sig}; stopping safely..."
-  handle_failure "SIGNAL_${sig}" 130
+  handle_failure "SIGNAL_${sig}" "${sig_rc}"
 }
 
+trap 'on_signal HUP' HUP
 trap 'on_signal INT' INT
 trap 'on_signal TERM' TERM
 

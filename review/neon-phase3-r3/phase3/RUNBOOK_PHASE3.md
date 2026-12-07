@@ -30,7 +30,7 @@
 |---|---|---|
 | `build/neon-sandbox-launcher` | 事前ビルド済み静的リンク PIE ランチャーバイナリ | 配置元（SHA-256 検証対象） |
 | `build/neon-sandbox-launcher.sha256` | ランチャーバイナリの SHA-256 チェックサム | 検証元 |
-| `apparmor/neon-sandbox-launcher.profile` | 固定パス限定 AppArmor プロファイル（`userns,` のみ） | 配置元 |
+| `apparmor/neon-sandbox-launcher.profile` | 固定パス限定 AppArmor プロファイル（ランチャー本体に `userns,`、exec 時に子プロファイル `neon-sandbox-launcher//sandbox` へスタック遷移し `userns`/`capability`/`mount` 等を明示拒否） | 配置元 |
 | `systemd/neon-sandbox.slice` | ユーザー空間 cgroup v2 合算制限（`MemoryHigh=1800M`, `MemoryMax=2G`, `MemorySwapMax=0`, `TasksMax=256`, `CPUQuota=100%`） | 一般ユーザー（もち側） |
 | `phase3/stage_and_run.sh` | **SWARM-ADV-12 対策ブートストラッパ**：`/run` 配下の root 所有ステージング領域へ全ファイルを複製し、固定ハッシュ照合（`MANIFEST.sha256`＋全 11 ファイル）完了後にのみ保護領域から実行 | **所有者（sudo 1回・1コマンドの入口）** |
 | `phase3/MANIFEST.sha256` | root／verify が実行・参照する全 11 ファイルの SHA-256 マニフェスト（`stage_and_run.sh` 内にハッシュを固定） | 検証基準 |
@@ -45,15 +45,16 @@
 
 ## 2. 【所有者作業】パッケージ転送と一括実行（管理者 sudo 操作は最終 1 回・1 コマンドのみ）
 
-### 所有者の操作回数・コマンド数の確定（SWARM-ADV-12 対策済み）
+### 所有者の操作回数・コマンド数の確定（SWARM-ADV-12〜16 対策済み）
+- **推奨**: SSH 切断耐性のため `tmux` セッション内での実行を推奨（なお `run_phase3_evo.sh` 側でも `SIGHUP` を捕捉して自動切り戻し＋ログ書き出しを実行する）。
 - **所有者の管理者（`sudo`）操作**: **計 1 回・1 コマンドのみ**
   ```bash
   cd ~/isolation-study
-  sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -rf \"$S\"" EXIT; install -o root -g root -m 0700 phase3/stage_and_run.sh "$S/stage_and_run.sh"; echo "c77fc68edc3f052ac177178b9272cc5f1e052894c1449bd2b4025a282d4b6ed5  $S/stage_and_run.sh" | sha256sum -c -; bash "$S/stage_and_run.sh" --src "$PWD" --stage-dir "$S"'
+  sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -rf \"$S\"" EXIT; trap "exit 129" HUP; install -o root -g root -m 0700 phase3/stage_and_run.sh "$S/stage_and_run.sh"; echo "f5c5068c259ca3c41facbe1a420a1d0dfb8b95a93d038c97ab3f1dd4c3e4a09e  $S/stage_and_run.sh" | sha256sum -c -; bash "$S/stage_and_run.sh" --src "$PWD" --stage-dir "$S"'
   ```
 - **SWARM-ADV-12（ユーザー書込み可能領域からの root 実行・TOCTOU すり替え）対策の仕組み**:
   1. 一般ユーザーが書込み不能な `/run` 配下（`/` および `/run` ともに `root:root 0755`）に一時ディレクトリ `$S`（`root:root 0700`）を作成する。
-  2. まず `phase3/stage_and_run.sh` のみを `$S` へコピーし、所有者のコマンドに含まれるレビュー済み SHA-256（`c77fc68edc3f052ac177178b9272cc5f1e052894c1449bd2b4025a282d4b6ed5`）と root 自身が照合する（不一致なら即停止し、1 行も未検証コードを実行しない）。
+  2. まず `phase3/stage_and_run.sh` のみを `$S` へコピーし、所有者のコマンドに含まれるレビュー済み SHA-256（`f5c5068c259ca3c41facbe1a420a1d0dfb8b95a93d038c97ab3f1dd4c3e4a09e`）と root 自身が照合する（不一致なら即停止し、1 行も未検証コードを実行しない）。
   3. 検証済み `stage_and_run.sh` が `phase3/MANIFEST.sha256` を `$S` へコピーして内蔵ハッシュと照合し、マニフェスト記載の全 11 ファイル（シンボリックリンク拒否）を `$S` へ複製後、`sha256sum -c phase3/MANIFEST.sha256` を通過した後にのみ `$S` から `run_phase3_evo.sh` を起動する。
   4. 実行中のルート側ログはすべて `$S/.run_logs`（`root:root`）に書き込み、終了時に `$SUDO_USER` へ権限降格して `results/phase3_evo_run_<日時>/` へ書き出す（root はホーム配下へ一切書き込まない）。終了時に `trap` が `$S` を自動削除するため、承認範囲の 2 ファイル以外に永続ファイルは一切残らない。
   5. 誤ってホーム配下から直接 `sudo bash phase3/run_phase3_evo.sh`（または `install_evo.sh` / `rollback_evo.sh`）を実行した場合、各スクリプト内蔵のパス保護ガードが一般ユーザー書込み可能パスを検知して **fail-closed で拒否** する。
@@ -73,7 +74,7 @@ bash phase3/run_phase3_evo.sh --dry-run
 ### 2.2 本実行（所有者が sudo で 1 回のみ実行）
 ```bash
 cd ~/isolation-study
-sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -rf \"$S\"" EXIT; install -o root -g root -m 0700 phase3/stage_and_run.sh "$S/stage_and_run.sh"; echo "c77fc68edc3f052ac177178b9272cc5f1e052894c1449bd2b4025a282d4b6ed5  $S/stage_and_run.sh" | sha256sum -c -; bash "$S/stage_and_run.sh" --src "$PWD" --stage-dir "$S"'
+sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -rf \"$S\"" EXIT; trap "exit 129" HUP; install -o root -g root -m 0700 phase3/stage_and_run.sh "$S/stage_and_run.sh"; echo "f5c5068c259ca3c41facbe1a420a1d0dfb8b95a93d038c97ab3f1dd4c3e4a09e  $S/stage_and_run.sh" | sha256sum -c -; bash "$S/stage_and_run.sh" --src "$PWD" --stage-dir "$S"'
 ```
 
 **`run_phase3_evo.sh` が自動実行する全 10 段階（各段階ログとサマリーは `results/phase3_evo_run_<日時>/` に保存）**:
@@ -110,11 +111,13 @@ bash phase3/verify_evo.sh
 **自動検証される全項目（ログは `results/phase3_evo_full_<日時>.log` に保存）**:
 - **V01**: 検証前の本番 LLM サービス（`127.0.0.1:18080/18081/18082`）への読み取り専用疎通確認・メモリ使用量記録
 - **V02**: 配置済みバイナリの SHA-256 一致・`root:root 0755`・非 setuid・非 setcap 確認
-- **V03**: 迂回経路にならないことの確認
-  - `kernel.apparmor_restrict_unprivileged_userns` が `1` のまま
-  - 直接 `unshare -Ur /bin/true` が EPERM で失敗
-  - ランチャーのコピーを `/tmp/...` に置いて実行すると **終了コード 77（`ERR_USERNS_EPERM`）** で拒否されること
-- **V04**: コア隔離テスト `tests/test_isolation.sh`（T01〜T11）全件合格
+- **V03**: 迂回経路にならないことの確認（SWARM-ADV-13 拡張済み）
+  - `V03a`: `kernel.apparmor_restrict_unprivileged_userns` が `1` のまま
+  - `V03b`: 直接 `unshare -Ur /bin/true` が EPERM で失敗
+  - `V03c`: ランチャーのコピーを `/tmp/...` に置いて実行すると **終了コード 77（`ERR_USERNS_EPERM`）** で拒否されること
+  - `V03d`: 診断用オプション（`--no-seccomp`, `--no-landlock`）が配布バイナリから除外されており `rc=64` で拒否されること
+  - `V03e`: ランチャー経由で起動した一般ユーザープロセスで `/proc/self/attr/current` が子プロファイル（`neon-sandbox-launcher//sandbox`）へ遷移しており、`CapEff=0000000000000000` かつ入れ子 `unshare -Urn` が不成立であること（成立した場合は FAIL として自動切り戻しへ進む）
+- **V04**: コア隔離テスト `tests/test_isolation.sh`（T01〜T11、`T07b` の `clone3(CLONE_NEWUSER)` 拒否＋通常スレッド動作試験を含む）全件合格
 - **V05**: ホスト `$HOME`、`$HOME/.ssh`、`~/.aws`、`~/.config`、`~/.netrc`、一時カナリアファイル、`/root`、`/etc/shadow`、GPU デバイス（`/dev/nvidia*`, `/dev/dri*`, `/dev/kfd`）、`/dev/kvm`、ディスクデバイスがサンドボックス内から完全に不可視であること
 - **V06**: サンドボックス内から `127.0.0.1:18080/18081/18082` へ接続できないこと
 - **V07**: 合算資源制限（`~/.config/systemd/user/neon-sandbox.slice` の `MemoryHigh=1800M` / `MemoryMax=2G` / `MemorySwapMax=0`）
@@ -149,7 +152,7 @@ NEON_SANDBOX_LAUNCHER=/usr/local/libexec/neon-sandbox/neon-sandbox-launcher \
 ### Step 4-1: プロファイルのみアンロード（所有者・sudo）
 ```bash
 cd ~/isolation-study
-sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -rf \"$S\"" EXIT; install -o root -g root -m 0700 phase3/stage_and_run.sh "$S/stage_and_run.sh"; echo "c77fc68edc3f052ac177178b9272cc5f1e052894c1449bd2b4025a282d4b6ed5  $S/stage_and_run.sh" | sha256sum -c -; bash "$S/stage_and_run.sh" --src "$PWD" --stage-dir "$S" --target rollback_evo.sh -- --unload-only'
+sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -rf \"$S\"" EXIT; trap "exit 129" HUP; install -o root -g root -m 0700 phase3/stage_and_run.sh "$S/stage_and_run.sh"; echo "f5c5068c259ca3c41facbe1a420a1d0dfb8b95a93d038c97ab3f1dd4c3e4a09e  $S/stage_and_run.sh" | sha256sum -c -; bash "$S/stage_and_run.sh" --src "$PWD" --stage-dir "$S" --target rollback_evo.sh -- --unload-only'
 ```
 
 ### Step 4-2: fail-closed（終了コード 77）確認（もち側・一般ユーザー）
@@ -162,7 +165,7 @@ bash phase3/verify_evo.sh --mode post-unload
 ```bash
 # 所有者:
 cd ~/isolation-study
-sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -rf \"$S\"" EXIT; install -o root -g root -m 0700 phase3/stage_and_run.sh "$S/stage_and_run.sh"; echo "c77fc68edc3f052ac177178b9272cc5f1e052894c1449bd2b4025a282d4b6ed5  $S/stage_and_run.sh" | sha256sum -c -; bash "$S/stage_and_run.sh" --src "$PWD" --stage-dir "$S" --target rollback_evo.sh -- --reload'
+sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -rf \"$S\"" EXIT; trap "exit 129" HUP; install -o root -g root -m 0700 phase3/stage_and_run.sh "$S/stage_and_run.sh"; echo "f5c5068c259ca3c41facbe1a420a1d0dfb8b95a93d038c97ab3f1dd4c3e4a09e  $S/stage_and_run.sh" | sha256sum -c -; bash "$S/stage_and_run.sh" --src "$PWD" --stage-dir "$S" --target rollback_evo.sh -- --reload'
 ```
 ```bash
 # もち側:
@@ -174,7 +177,7 @@ bash phase3/verify_evo.sh --mode post-reload
 ```bash
 # 所有者:
 cd ~/isolation-study
-sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -rf \"$S\"" EXIT; install -o root -g root -m 0700 phase3/stage_and_run.sh "$S/stage_and_run.sh"; echo "c77fc68edc3f052ac177178b9272cc5f1e052894c1449bd2b4025a282d4b6ed5  $S/stage_and_run.sh" | sha256sum -c -; bash "$S/stage_and_run.sh" --src "$PWD" --stage-dir "$S" --target rollback_evo.sh -- --remove'
+sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -rf \"$S\"" EXIT; trap "exit 129" HUP; install -o root -g root -m 0700 phase3/stage_and_run.sh "$S/stage_and_run.sh"; echo "f5c5068c259ca3c41facbe1a420a1d0dfb8b95a93d038c97ab3f1dd4c3e4a09e  $S/stage_and_run.sh" | sha256sum -c -; bash "$S/stage_and_run.sh" --src "$PWD" --stage-dir "$S" --target rollback_evo.sh -- --remove'
 ```
 ```bash
 # もち側:

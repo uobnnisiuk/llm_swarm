@@ -278,6 +278,7 @@ cleanup() {
   rm -f "${HOST_CANARY}"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -530,6 +531,59 @@ if [[ -x "${LAUNCHER}" ]]; then
     skip "V03c_copied_launcher_denied" "Host allows unprivileged userns (--allow-non-restricted)"
   else
     fail "V03c_copied_launcher_denied" "Copied launcher expected rc=77, got rc=${CRC}, out='${COUT}'"
+  fi
+
+  # V03d: Diagnostic bypass flags (--no-seccomp, --no-landlock) must be absent from shipped binary (SWARM-ADV-13)
+  V03D_OK=1
+  for diag_flag in --no-seccomp --no-landlock; do
+    DOUT="$(run_with_timeout "${CMD_TIMEOUT}" "${LAUNCHER}" "${diag_flag}" -- /bin/true 2>&1)"
+    DRC=$?
+    if [[ ${DRC} -ne 64 ]]; then
+      fail "V03d_diagnostic_flags_disabled" "Flag '${diag_flag}' was not rejected with usage rc=64 (got rc=${DRC}, out='${DOUT}')"
+      V03D_OK=0
+      break
+    fi
+  done
+  if [[ ${V03D_OK} -eq 1 ]]; then
+    pass "V03d_diagnostic_flags_disabled" "Diagnostic flags --no-seccomp and --no-landlock are removed from shipped binary (rc=64)"
+  fi
+
+  # V03e: Verify child does NOT inherit launcher AppArmor userns profile and nested unshare -Urn fails with CapEff=0 (SWARM-ADV-13)
+  V03E_OUT="$(run_with_timeout "${CMD_TIMEOUT}" "${LAUNCHER}" -- /bin/sh -c '
+    ATTR="$(cat /proc/self/attr/current 2>/dev/null || echo UNAVAILABLE)"
+    CAP="$(awk "/^CapEff:/ {print \$2}" /proc/self/status 2>/dev/null || echo UNKNOWN)"
+    echo "ATTR=${ATTR}"
+    echo "CAPEFF=${CAP}"
+    if command -v unshare >/dev/null 2>&1; then
+      NEST_OUT="$(unshare -Urn /bin/sh -c "awk \"/^CapEff:/ {print \\\$2}\" /proc/self/status" 2>&1)"
+      NEST_RC=$?
+      echo "NEST_RC=${NEST_RC}"
+      echo "NEST_OUT=${NEST_OUT}"
+    else
+      echo "NEST_RC=NO_UNSHARE"
+    fi
+  ' 2>&1)"
+  V03E_RC=$?
+  V03E_ATTR="$(printf '%s\n' "${V03E_OUT}" | sed -n 's/^ATTR=//p' | head -n 1)"
+  V03E_CAP="$(printf '%s\n' "${V03E_OUT}" | sed -n 's/^CAPEFF=//p' | head -n 1)"
+  V03E_NEST_RC="$(printf '%s\n' "${V03E_OUT}" | sed -n 's/^NEST_RC=//p' | head -n 1)"
+  V03E_NEST_OUT="$(printf '%s\n' "${V03E_OUT}" | sed -n 's/^NEST_OUT=//p' | head -n 1)"
+
+  if [[ ${V03E_RC} -ne 0 ]]; then
+    fail "V03e_apparmor_no_userns_inheritance" "Sandbox probe failed to execute (rc=${V03E_RC}, out='${V03E_OUT}')"
+  elif [[ "${V03E_CAP}" != "0000000000000000" ]]; then
+    fail "V03e_apparmor_no_userns_inheritance" "Non-zero CapEff inside sandbox: CapEff=${V03E_CAP} (attr='${V03E_ATTR}')"
+  elif [[ "${V03E_NEST_RC}" == "0" ]]; then
+    fail "V03e_apparmor_no_userns_inheritance" "CRITICAL: nested 'unshare -Urn' SUCCEEDED inside sandbox (CapEff='${V03E_NEST_OUT}', attr='${V03E_ATTR}')!"
+  elif [[ ${ALLOW_NON_RESTRICTED} -eq 0 ]]; then
+    # On EVO (AppArmor enforcing), child MUST be confined by the stacked/child sandbox profile (NOT plain neon-sandbox-launcher or unconfined)
+    if [[ "${V03E_ATTR}" == *"neon-sandbox-launcher//sandbox"* ]]; then
+      pass "V03e_apparmor_no_userns_inheritance" "AppArmor transitioned to restricted child profile ('${V03E_ATTR}'), CapEff=0, nested unshare -Urn denied (rc=${V03E_NEST_RC})"
+    else
+      fail "V03e_apparmor_no_userns_inheritance" "AppArmor child profile transition NOT observed! Expected 'neon-sandbox-launcher//sandbox' in /proc/self/attr/current, got '${V03E_ATTR}' (CapEff=${V03E_CAP}, nest_rc=${V03E_NEST_RC})"
+    fi
+  else
+    pass "V03e_apparmor_no_userns_inheritance" "CapEff=0 and nested unshare -Urn denied (rc=${V03E_NEST_RC}); AppArmor attr='${V03E_ATTR}' (AppArmor label check skipped via --allow-non-restricted; mandatory on EVO)"
   fi
 fi
 
