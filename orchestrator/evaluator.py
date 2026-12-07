@@ -27,7 +27,7 @@ from orchestrator.models import (
     IndependentEvaluationRecord,
     RunState,
 )
-from orchestrator.sync_backup import LedgerSyncBackup
+from orchestrator.sync_backup import LedgerIntegrityError, LedgerSyncBackup
 from scripts.snapshot_builder import materialize_isolated_workspace
 
 EVALUABLE_DISPOSITIONS = frozenset(
@@ -415,6 +415,30 @@ class IndependentEvaluator:
         for cand in targets:
             existing = self.db.get_independent_evaluation(cand.candidate_id)
             if existing is not None:
+                raw_log_path = (existing.evaluator_log_path or "").strip()
+                rel_log = Path(raw_log_path) if raw_log_path else None
+                if rel_log is None or rel_log.is_absolute():
+                    raise LedgerIntegrityError(
+                        f"FAIL-CLOSED: Existing independent_evaluation for run {run_id!r}, "
+                        f"candidate {cand.candidate_id!r} references invalid evaluator_log_path "
+                        f"{existing.evaluator_log_path!r}"
+                    )
+                log_abs = self.sync.ledger_repo_dir / rel_log
+                try:
+                    log_abs.resolve().relative_to(self.sync.ledger_repo_dir.resolve())
+                except ValueError as exc:
+                    raise LedgerIntegrityError(
+                        f"FAIL-CLOSED: Existing independent_evaluation for run {run_id!r}, "
+                        f"candidate {cand.candidate_id!r} references evaluator_log_path outside "
+                        f"ledger_repo: {existing.evaluator_log_path!r}"
+                    ) from exc
+                if not log_abs.is_file():
+                    raise LedgerIntegrityError(
+                        f"FAIL-CLOSED: Existing independent_evaluation for run {run_id!r}, "
+                        f"candidate {cand.candidate_id!r} references missing evaluator_log_path "
+                        f"{existing.evaluator_log_path!r} in {self.sync.ledger_repo_dir}"
+                    )
+                extra_paths.append(log_abs)
                 results.append(existing)
                 failure_categories[cand.candidate_id] = (
                     "NONE"

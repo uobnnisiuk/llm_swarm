@@ -252,11 +252,18 @@ class RunStateMachine:
                 clear_local=metrics["local_usage_missing"] > 0,
                 clear_cloud=metrics["cloud_usage_missing"] > 0,
             )
+            merged_extra_paths: list[Path] = []
+            seen_paths: set[Path] = set()
+            for p in list(extra_paths or []) + self._collect_run_review_paths(run_id):
+                resolved_p = Path(p).resolve()
+                if resolved_p not in seen_paths:
+                    seen_paths.add(resolved_p)
+                    merged_extra_paths.append(Path(p))
             self.sync.commit_state_transition(
                 run_id,
                 new_state=new_state.value,
                 audit_event=event,
-                extra_paths=extra_paths,
+                extra_paths=merged_extra_paths or None,
                 wall_time_sec=_elapsed_wall(),
                 gpu_occupancy_sec=round(metrics["gpu_occupancy_sec"], 4),
                 cloud_wait_sec=round(metrics["cloud_wait_sec"], 4),
@@ -1019,6 +1026,32 @@ class RunStateMachine:
             # Always clean up ephemeral generation workspaces after agent phase ends
             if run_workdir_base.exists():
                 shutil.rmtree(run_workdir_base, ignore_errors=True)
+
+    def _collect_run_review_paths(self, run_id: str) -> list[Path]:
+        """Collect existing ledger-relative cloud review raw files for a run (SR-20 / SWARM-ADV-18)."""
+        ledger_root = self.sync.ledger_repo_dir.resolve()
+        collected: list[Path] = []
+        seen: set[Path] = set()
+        for cand in self.db.list_candidates_for_run(run_id):
+            for rev in self.db.list_cloud_reviews(cand.candidate_id):
+                raw_rel = (rev.raw_review_path or "").strip()
+                if not raw_rel:
+                    continue
+                rel_obj = Path(raw_rel)
+                if rel_obj.is_absolute():
+                    continue
+                candidate_path = self.sync.ledger_repo_dir / rel_obj
+                if not candidate_path.is_file():
+                    continue
+                resolved = candidate_path.resolve()
+                try:
+                    resolved.relative_to(ledger_root)
+                except ValueError:
+                    continue
+                if resolved not in seen:
+                    seen.add(resolved)
+                    collected.append(candidate_path)
+        return collected
 
     def _clear_missing_run_token_columns(
         self,

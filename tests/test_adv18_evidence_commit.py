@@ -1,0 +1,516 @@
+"""SWARM-ADV-18 (SR-20) tests: evidence file Git tracking on state transitions, evaluator reuse, backup/restore, and Fail-Closed verify."""
+
+from __future__ import annotations
+
+import hashlib
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import yaml
+
+from orchestrator.cloud_review_client import (
+    CloudReviewClient,
+    InMemoryMockTransport,
+    RemoteComment,
+)
+from orchestrator.config import load_experiment_freeze
+from orchestrator.db import SwarmDB, utc_now_iso
+from orchestrator.evaluator import IndependentEvaluator
+from orchestrator.execution_backend import LocalSubprocessBackend
+from orchestrator.gate1_runner import Gate1Runner
+from orchestrator.idempotency import compute_idem_key
+from orchestrator.llm_client import GenerationRequest, GenerationResponse, MockLLMClient
+from orchestrator.models import (
+    AgentVerdict,
+    Arm,
+    CandidateDisposition,
+    CandidateRecord,
+    CloudReviewRecord,
+    Gate2Decision,
+    IndependentEvaluationRecord,
+    RunRecord,
+    RunState,
+    TaskRecord,
+)
+from orchestrator.scheduler import ExperimentScheduler
+from orchestrator.state_machine import RunExecutionHooks, RunStateMachine
+from orchestrator.sync_backup import LedgerIntegrityError, LedgerSyncBackup
+from scripts.snapshot_builder import build_stripped_tarball
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PROTECTED_FILE = REPO_ROOT / "config" / "protected_paths.txt"
+
+
+def _git_ls_files(ledger_dir: Path, *paths: str) -> set[str]:
+    cmd = ["git", "-C", str(ledger_dir), "ls-files", "-z"]
+    if paths:
+        cmd.extend(["--", *paths])
+    res = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    return {entry for entry in res.stdout.split("\0") if entry}
+
+
+def _make_base_task_fixture(base_dir: Path, task_id: str) -> tuple[Path, Path, Path, Path, Path]:
+    src_repo = base_dir / "src_repo"
+    src_repo.mkdir(parents=True)
+    (src_repo / "src").mkdir()
+    (src_repo / "src" / "Solver.cs").write_text("BUGGY\n", encoding="utf-8")
+    (src_repo / "tests").mkdir()
+    (src_repo / "tests" / "BasicTests.cs").write_text("ok\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(src_repo), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(src_repo), "config", "user.name", "t"], check=True)
+    subprocess.run(["git", "-C", str(src_repo), "config", "user.email", "t@localhost"], check=True)
+    subprocess.run(["git", "-C", str(src_repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(src_repo), "commit", "-m", "base"], check=True, capture_output=True)
+
+    snaps = base_dir / "snapshots"
+    build_stripped_tarball(src_repo, "HEAD", snaps / f"{task_id}.tar")
+
+    spec_path = base_dir / f"{task_id}_spec.md"
+    spec_path.write_text("Fix Solver.cs so it contains FIXED.\n", encoding="utf-8")
+
+    profile_path = base_dir / f"{task_id}_ci.yaml"
+    profile_path.write_text(
+        yaml.safe_dump(
+            {
+                "task_id": task_id,
+                "environment": {},
+                "container_options": {"network": "none", "memory_limit_gib": 6.0},
+                "steps": [
+                    {"name": "Mock build & test", "command": "grep -q FIXED src/Solver.cs"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    hidden_dir = base_dir / "hidden_assets" / task_id
+    (hidden_dir / "overlay" / "tests").mkdir(parents=True)
+    (hidden_dir / "overlay" / "tests" / "hidden_check.sh").write_text(
+        "#!/usr/bin/env bash\ngrep -qx 'FIXED' src/Solver.cs\n",
+        encoding="utf-8",
+    )
+    (hidden_dir / "eval_config.yaml").write_text(
+        yaml.safe_dump({"hidden_test_command": "bash tests/hidden_check.sh"}),
+        encoding="utf-8",
+    )
+    return src_repo, snaps, spec_path, profile_path, hidden_dir
+
+
+def _make_patch(base_repo: Path, new_solver_text: str) -> str:
+    tmp = tempfile.TemporaryDirectory()
+    try:
+        ws = Path(tmp.name) / "ws"
+        subprocess.run(["git", "clone", str(base_repo), str(ws)], check=True, capture_output=True)
+        (ws / "src" / "Solver.cs").write_text(new_solver_text, encoding="utf-8")
+        return subprocess.run(
+            ["git", "-C", str(ws), "diff", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+    finally:
+        tmp.cleanup()
+
+
+class TestAdv18EvidenceCommit(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.db = SwarmDB(self.base / "state" / "swarm.db")
+        self.db.initialize()
+        self.sync = LedgerSyncBackup(self.base / "ledger_repo", self.db)
+        self.sync.ensure_ledger_repo()
+        (
+            self.src_repo,
+            self.snaps,
+            self.spec_path,
+            self.profile_path,
+            self.hidden_dir,
+        ) = _make_base_task_fixture(self.base, "CAL-01")
+        self.db.upsert_task(
+            TaskRecord(
+                task_id="CAL-01",
+                split="calibration",
+                snapshot_sha="a" * 40,
+                difficulty="M",
+                difficulty_weight=3,
+                spec_path=str(self.spec_path),
+                gate1_profile_path=str(self.profile_path),
+                hidden_eval_dir=str(self.hidden_dir),
+            )
+        )
+        self.freeze_cfg = load_experiment_freeze(REPO_ROOT / "config" / "experiment_freeze.yaml")
+
+    def tearDown(self) -> None:
+        self.db.close()
+        self.tmp.cleanup()
+
+    def _run_g2_to_approve(self, sync: LedgerSyncBackup, run_prefix: str) -> RunRecord:
+        transport = InMemoryMockTransport()
+        cloud_client = CloudReviewClient(
+            self.db,
+            transport,
+            sync.ledger_repo_dir,
+            reviewer_allowlist={"gemini-task-agent": "gemini-task-agent"},
+        )
+        review_counter = {"count": 0}
+
+        def _llm_handler(req: GenerationRequest) -> GenerationResponse:
+            if req.iteration_no == 1:
+                return GenerationResponse(
+                    file_edits={"src/Solver.cs": "FIXED_V1\n"},
+                    prompt_tokens=1000,
+                    completion_tokens=200,
+                    gpu_occupancy_sec=1.0,
+                )
+            return GenerationResponse(
+                file_edits={"src/Solver.cs": "FIXED\n"},
+                prompt_tokens=900,
+                completion_tokens=180,
+                gpu_occupancy_sec=1.0,
+            )
+
+        def _review_hook(run_id: str, pr_id: str, cand: CandidateRecord) -> list[RemoteComment]:
+            review_counter["count"] += 1
+            req_id = compute_idem_key(
+                run_id,
+                "POST_REVIEW_REQUEST",
+                f"{cand.candidate_id}:{cand.patch_sha256[:12]}:iter-{cand.iteration_no}",
+            )
+            decision = "REQUEST_CHANGES" if cand.iteration_no == 1 else "APPROVE"
+            body = (
+                "```yaml\n"
+                'schema_version: "v1"\n'
+                f'review_request_id: "{req_id}"\n'
+                f'target_candidate_id: "{cand.candidate_id}"\n'
+                f'target_patch_sha256: "{cand.patch_sha256}"\n'
+                'reviewer_model_id: "gemini-task-agent"\n'
+                f'decision: "{decision}"\n'
+                'confidence: "high"\n'
+                "findings: []\n"
+                "unresolved_questions: []\n"
+                "token_usage:\n"
+                "  prompt_tokens: 400\n"
+                "  completion_tokens: 100\n"
+                "```\n"
+            )
+            return [
+                RemoteComment(
+                    comment_id=f"adv18-rev-{review_counter['count']}",
+                    author="gemini-task-agent",
+                    body=body,
+                    created_at=utc_now_iso(),
+                )
+            ]
+
+        sm = RunStateMachine(
+            db=self.db,
+            sync_backup=sync,
+            freeze_cfg=self.freeze_cfg,
+            llm_client=MockLLMClient(_llm_handler),
+            gate1_runner=Gate1Runner(LocalSubprocessBackend(), PROTECTED_FILE),
+            workdirs_root=self.base / f"workdirs_{run_prefix}",
+            snapshots_dir=self.snaps,
+            cloud_client=cloud_client,
+            hooks=RunExecutionHooks(on_review_requested=_review_hook),
+        )
+        sched = ExperimentScheduler(
+            db=self.db,
+            sync=sync,
+            freeze_cfg=self.freeze_cfg,
+            freeze_sha256="a" * 64,
+            state_machine=sm,
+        )
+        sched.enqueue_matrix(["CAL-01"], arms=[Arm.G2_SINGLE_WITH_CLOUD], run_prefix=run_prefix)
+        completed = sched.run_all_queued()
+        self.assertEqual(len(completed), 1)
+        return completed[0]
+
+    def _seed_completed_run_for_eval(self, run_id: str, cand_id: str) -> tuple[str, str]:
+        patch_text = _make_patch(self.src_repo, "FIXED\n")
+        patch_rel = f"patches/{cand_id}.patch"
+        patch_abs = self.sync.ledger_repo_dir / patch_rel
+        patch_abs.parent.mkdir(parents=True, exist_ok=True)
+        patch_abs.write_text(patch_text, encoding="utf-8")
+        patch_sha = hashlib.sha256(patch_text.encode("utf-8")).hexdigest()
+
+        self.db.create_run(
+            RunRecord(
+                run_id=run_id,
+                experiment_freeze_sha256="b" * 64,
+                task_id="CAL-01",
+                arm=Arm.G1_SINGLE_NO_CLOUD.value,
+                state=RunState.COMPLETED_AGENT_PHASE.value,
+                agent_verdict=AgentVerdict.CLAIMED_VERIFIED.value,
+                selected_candidate_id=cand_id,
+                wall_time_sec=10.0,
+                gpu_occupancy_sec=5.0,
+                local_prompt_tokens=100,
+                local_completion_tokens=20,
+            )
+        )
+        self.db.insert_candidate(
+            CandidateRecord(
+                candidate_id=cand_id,
+                run_id=run_id,
+                iteration_no=1,
+                worker_slot="qwen4-slot-1",
+                patch_path=patch_rel,
+                patch_sha256=patch_sha,
+                gate1_passed=1,
+                gate1_duration_sec=1.0,
+                gate1_peak_rss_mib=64.0,
+                gate2_decision=Gate2Decision.NOT_APPLICABLE.value,
+                disposition=CandidateDisposition.SELECTED_FINAL.value,
+                rejection_reason=None,
+                created_at=utc_now_iso(),
+            )
+        )
+        self.sync.commit_state_transition(
+            run_id,
+            new_state=RunState.COMPLETED_AGENT_PHASE.value,
+            audit_event={"event": "seeded_completed", "run_id": run_id},
+            extra_paths=[patch_abs],
+        )
+        return patch_rel, patch_sha
+
+    def test_t1_gate2_raw_review_paths_tracked_after_approve(self) -> None:
+        run = self._run_g2_to_approve(self.sync, run_prefix="t1")
+        self.assertEqual(run.state, RunState.COMPLETED_AGENT_PHASE.value)
+        self.assertEqual(run.agent_verdict, AgentVerdict.CLAIMED_VERIFIED.value)
+
+        cands = self.db.list_candidates_for_run(run.run_id)
+        review_paths: list[str] = []
+        for cand in cands:
+            for rev in self.db.list_cloud_reviews(cand.candidate_id):
+                review_paths.append(rev.raw_review_path)
+
+        self.assertGreaterEqual(len(review_paths), 2)
+        tracked_reviews = _git_ls_files(self.sync.ledger_repo_dir, "reviews/")
+        for rel_path in review_paths:
+            self.assertTrue((self.sync.ledger_repo_dir / rel_path).is_file())
+            self.assertIn(rel_path, tracked_reviews)
+
+        self.sync.verify_integrity_fail_closed()
+
+    def test_t2a_evaluate_reused_row_commits_untracked_log(self) -> None:
+        run_id = "run-t2a"
+        cand_id = "cand-t2a-1"
+        _, patch_sha = self._seed_completed_run_for_eval(run_id, cand_id)
+
+        # Simulate SIGKILL window: DB row inserted and log written to disk, but not yet git-added.
+        log_rel = f"audit/eval_{cand_id}.log"
+        log_abs = self.sync.ledger_repo_dir / log_rel
+        log_abs.parent.mkdir(parents=True, exist_ok=True)
+        log_abs.write_text("status=EVALUATED\nindependent_verdict=PASS\n", encoding="utf-8")
+
+        self.db.insert_independent_evaluation(
+            IndependentEvaluationRecord(
+                candidate_id=cand_id,
+                run_id=run_id,
+                evaluated_patch_sha256=patch_sha,
+                hidden_tests_passed=1,
+                ci_full_harness_passed=1,
+                spec_coverage_score=None,
+                minimality_score=None,
+                root_cause_score=None,
+                independent_verdict="PASS",
+                evaluator_log_path=log_rel,
+                evaluated_at=utc_now_iso(),
+            )
+        )
+        self.assertNotIn(log_rel, _git_ls_files(self.sync.ledger_repo_dir))
+
+        evaluator = IndependentEvaluator(
+            db=self.db,
+            sync_backup=self.sync,
+            backend=LocalSubprocessBackend(),
+            snapshots_dir=self.snaps,
+        )
+        results = evaluator.evaluate_run(run_id)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(self.db.get_run(run_id).state, RunState.EVALUATED.value)
+        self.assertIn(log_rel, _git_ls_files(self.sync.ledger_repo_dir))
+        self.sync.verify_integrity_fail_closed()
+
+    def test_t2b_evaluate_reused_row_missing_log_fails_closed(self) -> None:
+        run_id = "run-t2b"
+        cand_id = "cand-t2b-1"
+        _, patch_sha = self._seed_completed_run_for_eval(run_id, cand_id)
+
+        missing_log_rel = f"audit/eval_{cand_id}.log"
+        self.assertFalse((self.sync.ledger_repo_dir / missing_log_rel).exists())
+
+        self.db.insert_independent_evaluation(
+            IndependentEvaluationRecord(
+                candidate_id=cand_id,
+                run_id=run_id,
+                evaluated_patch_sha256=patch_sha,
+                hidden_tests_passed=1,
+                ci_full_harness_passed=1,
+                spec_coverage_score=None,
+                minimality_score=None,
+                root_cause_score=None,
+                independent_verdict="PASS",
+                evaluator_log_path=missing_log_rel,
+                evaluated_at=utc_now_iso(),
+            )
+        )
+
+        evaluator = IndependentEvaluator(
+            db=self.db,
+            sync_backup=self.sync,
+            backend=LocalSubprocessBackend(),
+            snapshots_dir=self.snaps,
+        )
+        with self.assertRaises(LedgerIntegrityError):
+            evaluator.evaluate_run(run_id)
+
+        self.assertEqual(self.db.get_run(run_id).state, RunState.COMPLETED_AGENT_PHASE.value)
+
+    def test_t3_backup_and_restore_preserves_review_and_evaluator_evidence(self) -> None:
+        mirror_bare = self.base / "backup" / "ledger_repo.git"
+        mirror_bare.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["git", "init", "--bare", str(mirror_bare)],
+            check=True,
+            capture_output=True,
+        )
+        sqlite_snaps = self.base / "backup" / "sqlite_snapshots"
+        sync_with_backup = LedgerSyncBackup(
+            self.sync.ledger_repo_dir,
+            self.db,
+            mirror_git_remote=str(mirror_bare),
+            sqlite_backup_dir=sqlite_snaps,
+        )
+
+        run = self._run_g2_to_approve(sync_with_backup, run_prefix="t3")
+        evaluator = IndependentEvaluator(
+            db=self.db,
+            sync_backup=sync_with_backup,
+            backend=LocalSubprocessBackend(),
+            snapshots_dir=self.snaps,
+        )
+        ev_records = evaluator.evaluate_run(run.run_id)
+        self.assertGreaterEqual(len(ev_records), 2)
+
+        final_run = self.db.get_run(run.run_id)
+        self.assertIsNotNone(final_run)
+        self.assertEqual(final_run.state, RunState.EVALUATED.value)
+        assert final_run.ledger_git_sha is not None
+
+        matching_snaps = sorted(sqlite_snaps.glob(f"*_{final_run.ledger_git_sha[:12]}.db"))
+        self.assertTrue(matching_snaps, "Expected SQLite snapshot for final EVALUATED commit")
+        latest_snap = matching_snaps[-1]
+
+        restore_ledger_dir = self.base / "restored" / "ledger_repo"
+        restore_db_path = self.base / "restored" / "swarm.db"
+        restored_db, restored_sync = LedgerSyncBackup.restore_from_backup(
+            mirror_bare,
+            latest_snap,
+            restore_ledger_dir,
+            restore_db_path,
+        )
+        try:
+            restored_cands = restored_db.list_candidates_for_run(run.run_id)
+            expected_review_paths: list[str] = []
+            expected_eval_paths: list[str] = []
+            for cand in restored_cands:
+                for rev in restored_db.list_cloud_reviews(cand.candidate_id):
+                    expected_review_paths.append(rev.raw_review_path)
+                ev = restored_db.get_independent_evaluation(cand.candidate_id)
+                if ev is not None:
+                    expected_eval_paths.append(ev.evaluator_log_path)
+
+            self.assertGreaterEqual(len(expected_review_paths), 2)
+            self.assertGreaterEqual(len(expected_eval_paths), 2)
+
+            tracked_restored = _git_ls_files(restore_ledger_dir)
+            for rel_path in expected_review_paths + expected_eval_paths:
+                self.assertTrue(
+                    (restore_ledger_dir / rel_path).is_file(),
+                    f"Missing restored evidence file: {rel_path}",
+                )
+                self.assertIn(rel_path, tracked_restored)
+            restored_sync.verify_integrity_fail_closed()
+        finally:
+            restored_db.close()
+
+    def test_t4a_sync_backups_sweeps_untracked_raw_review_into_git(self) -> None:
+        run_id = "run-t4a"
+        cand_id = "cand-t4a-1"
+        _, patch_sha = self._seed_completed_run_for_eval(run_id, cand_id)
+
+        untracked_rel = "reviews/rev-untracked-t4a.md"
+        untracked_abs = self.sync.ledger_repo_dir / untracked_rel
+        untracked_abs.parent.mkdir(parents=True, exist_ok=True)
+        untracked_abs.write_text("# raw review not yet tracked in git\n", encoding="utf-8")
+
+        self.db.insert_cloud_review(
+            CloudReviewRecord(
+                review_id="rev-untracked-t4a",
+                run_id=run_id,
+                candidate_id=cand_id,
+                reviewed_patch_sha256=patch_sha,
+                reviewer_model_id="gemini-task-agent",
+                decision="APPROVE",
+                confidence="high",
+                remote_comment_id="c-t4a-1",
+                raw_review_path=untracked_rel,
+                wait_time_sec=1.0,
+                is_hash_valid=1,
+                created_at=utc_now_iso(),
+            )
+        )
+        self.assertTrue(untracked_abs.is_file())
+        self.assertNotIn(untracked_rel, _git_ls_files(self.sync.ledger_repo_dir))
+
+        # Untracked-but-present file is permitted by verify_integrity_fail_closed (crash-window semantics)
+        self.sync.verify_integrity_fail_closed()
+
+        # sync_backups sweeps untracked DB-referenced evidence into a dedicated commit
+        self.sync.sync_backups(self.sync.head_sha())
+        self.assertIn(untracked_rel, _git_ls_files(self.sync.ledger_repo_dir))
+
+        # Subsequent sync_backups with no untracked evidence does not create an empty commit
+        head_after_sweep = self.sync.head_sha()
+        self.sync.sync_backups(head_after_sweep)
+        self.assertEqual(self.sync.head_sha(), head_after_sweep)
+
+    def test_t4b_verify_integrity_fail_closed_rejects_missing_evidence_file(self) -> None:
+        run_id = "run-t4b"
+        cand_id = "cand-t4b-1"
+        _, patch_sha = self._seed_completed_run_for_eval(run_id, cand_id)
+
+        missing_rel = "reviews/rev-missing-t4b.md"
+        self.assertFalse((self.sync.ledger_repo_dir / missing_rel).exists())
+
+        self.db.insert_cloud_review(
+            CloudReviewRecord(
+                review_id="rev-missing-t4b",
+                run_id=run_id,
+                candidate_id=cand_id,
+                reviewed_patch_sha256=patch_sha,
+                reviewer_model_id="gemini-task-agent",
+                decision="APPROVE",
+                confidence="high",
+                remote_comment_id="c-t4b-1",
+                raw_review_path=missing_rel,
+                wait_time_sec=1.0,
+                is_hash_valid=1,
+                created_at=utc_now_iso(),
+            )
+        )
+
+        with self.assertRaises(LedgerIntegrityError) as ctx:
+            self.sync.verify_integrity_fail_closed()
+        err_msg = str(ctx.exception)
+        self.assertIn(run_id, err_msg)
+        self.assertIn(cand_id, err_msg)
+        self.assertIn(missing_rel, err_msg)
+
+
+if __name__ == "__main__":
+    unittest.main()
