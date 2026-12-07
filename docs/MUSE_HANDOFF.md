@@ -79,7 +79,7 @@
 
 ### Step M5: Stage A（較正）→ 凍結 → Stage B（本評価）
 1. Stage A（較正2件）でタイムアウト・並列スロット数（`OI-09`）・実行モード（`Mode A` vs `Mode B`）を実測確定。
-2. `config/experiment_freeze.yaml` を確定し、`compute_experiment_freeze_sha256` で凍結ハッシュ算出・`ledger_repo` タグ付け（例：`freeze-p1-eval-v1`）。
+2. `config/experiment_freeze.yaml` を確定し、Stage B の課題をすべて登録したあとに、`run` の `run_start` が表示する `freeze_sha256`（または `backup` の `freeze_manifest_sha256`）を取得して `ledger_repo` へタグ付けする（例：`freeze-p1-eval-v1`）。タグ用の値は `compute_experiment_freeze_sha256` で個別に算出しない（呼び出し方に依存し、ランが記録する値と一致しないため。SWARM-ADV-9／SR-18）。
 3. Stage B（オーナー・ChatGPT・ClaudeがAgyと分離して作成した6課題 × 4群 = 24ラン）を実行し、`scripts/report_generator.py --split evaluation` で最終比較レポートを生成する（Stage A較正結果は厳格分離）。
 
 ---
