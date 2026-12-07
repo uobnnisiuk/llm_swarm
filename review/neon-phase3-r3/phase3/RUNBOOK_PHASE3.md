@@ -32,7 +32,9 @@
 | `build/neon-sandbox-launcher.sha256` | ランチャーバイナリの SHA-256 チェックサム | 検証元 |
 | `apparmor/neon-sandbox-launcher.profile` | 固定パス限定 AppArmor プロファイル（`userns,` のみ） | 配置元 |
 | `systemd/neon-sandbox.slice` | ユーザー空間 cgroup v2 合算制限（`MemoryHigh=1800M`, `MemoryMax=2G`, `MemorySwapMax=0`, `TasksMax=256`, `CPUQuota=100%`） | 一般ユーザー（もち側） |
-| `phase3/run_phase3_evo.sh` | **単一 sudo オーケストレーション**：導入→検証→アンロード→fail-closed確認→再ロード→検証→削除→原状確認→再導入→最終検証の全 10 段階を自動実行 | **所有者（sudo 1回・1コマンドのみ）** |
+| `phase3/stage_and_run.sh` | **SWARM-ADV-12 対策ブートストラッパ**：`/run` 配下の root 所有ステージング領域へ全ファイルを複製し、固定ハッシュ照合（`MANIFEST.sha256`＋全 11 ファイル）完了後にのみ保護領域から実行 | **所有者（sudo 1回・1コマンドの入口）** |
+| `phase3/MANIFEST.sha256` | root／verify が実行・参照する全 11 ファイルの SHA-256 マニフェスト（`stage_and_run.sh` 内にハッシュを固定） | 検証基準 |
+| `phase3/run_phase3_evo.sh` | **単一 sudo オーケストレーション**：導入→検証→アンロード→fail-closed確認→再ロード→検証→削除→原状確認→再導入→最終検証の全 10 段階を保護領域から自動実行 | `stage_and_run.sh` から自動呼出 |
 | `phase3/install_evo.sh` | 検証・2ファイル配置・AppArmor ロード・基本確認・失敗時自動ロールバック（`run_phase3_evo.sh` から自動呼出、単体実行も可） | 所有者（sudo） |
 | `phase3/rollback_evo.sh` | アンロード（`--unload-only`）／再ロード（`--reload`）／完全削除（`--remove`）（`run_phase3_evo.sh` から自動呼出、単体実行も可） | 所有者（sudo） |
 | `phase3/verify_evo.sh` | 隔離・迂回防止・認証情報/GPU遮断・合算制限・SIGKILL回収・本番無影響・切り戻し検証（`run_phase3_evo.sh` から一般ユーザー権限へ降格して自動呼出、単体実行も可） | 一般ユーザー（もち側） |
@@ -43,15 +45,21 @@
 
 ## 2. 【所有者作業】パッケージ転送と一括実行（管理者 sudo 操作は最終 1 回・1 コマンドのみ）
 
-### 所有者の操作回数・コマンド数の確定
+### 所有者の操作回数・コマンド数の確定（SWARM-ADV-12 対策済み）
 - **所有者の管理者（`sudo`）操作**: **計 1 回・1 コマンドのみ**
   ```bash
   cd ~/isolation-study
-  sudo bash phase3/run_phase3_evo.sh
+  sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -rf \"$S\"" EXIT; install -o root -g root -m 0700 phase3/stage_and_run.sh "$S/stage_and_run.sh"; echo "c77fc68edc3f052ac177178b9272cc5f1e052894c1449bd2b4025a282d4b6ed5  $S/stage_and_run.sh" | sha256sum -c -; bash "$S/stage_and_run.sh" --src "$PWD" --stage-dir "$S"'
   ```
+- **SWARM-ADV-12（ユーザー書込み可能領域からの root 実行・TOCTOU すり替え）対策の仕組み**:
+  1. 一般ユーザーが書込み不能な `/run` 配下（`/` および `/run` ともに `root:root 0755`）に一時ディレクトリ `$S`（`root:root 0700`）を作成する。
+  2. まず `phase3/stage_and_run.sh` のみを `$S` へコピーし、所有者のコマンドに含まれるレビュー済み SHA-256（`c77fc68edc3f052ac177178b9272cc5f1e052894c1449bd2b4025a282d4b6ed5`）と root 自身が照合する（不一致なら即停止し、1 行も未検証コードを実行しない）。
+  3. 検証済み `stage_and_run.sh` が `phase3/MANIFEST.sha256` を `$S` へコピーして内蔵ハッシュと照合し、マニフェスト記載の全 11 ファイル（シンボリックリンク拒否）を `$S` へ複製後、`sha256sum -c phase3/MANIFEST.sha256` を通過した後にのみ `$S` から `run_phase3_evo.sh` を起動する。
+  4. 実行中のルート側ログはすべて `$S/.run_logs`（`root:root`）に書き込み、終了時に `$SUDO_USER` へ権限降格して `results/phase3_evo_run_<日時>/` へ書き出す（root はホーム配下へ一切書き込まない）。終了時に `trap` が `$S` を自動削除するため、承認範囲の 2 ファイル以外に永続ファイルは一切残らない。
+  5. 誤ってホーム配下から直接 `sudo bash phase3/run_phase3_evo.sh`（または `install_evo.sh` / `rollback_evo.sh`）を実行した場合、各スクリプト内蔵のパス保護ガードが一般ユーザー書込み可能パスを検知して **fail-closed で拒否** する。
 - 導入・全検証・アンロード・fail-closed 確認・再ロード・復旧検証・完全削除・原状回復確認・再導入・最終検証の全 10 段階が、この 1 回の `sudo` 起動のみで最後まで（または異常時の安全な停止まで）自動で進行する。
 - 内部で `phase3/verify_evo.sh` を呼ぶ段階は、自動的に起動元の一般ユーザー（`$SUDO_USER`、必要なら `--verify-user <user>` で明示）へ権限降格して実行するため、非特権 `unshare` 拒否や `systemd --user`（`neon-sandbox.slice`）も実運用と同一条件で検証される。
-- ※検証完了後に EVO を完全未導入状態へ戻したまま終了したい場合のみ、別途 `sudo bash phase3/rollback_evo.sh --remove` を 1 回実行する。
+- ※検証完了後に EVO を完全未導入状態へ戻したまま終了したい場合のみ、手順 4 の検証済みコマンド（`--target rollback_evo.sh -- --remove`）を 1 回実行する。
 
 EVO に `isolation-study/` フォルダを転送（例: `scp -r` / `rsync`）した後、EVO 上で以下を実行する。
 
@@ -65,7 +73,7 @@ bash phase3/run_phase3_evo.sh --dry-run
 ### 2.2 本実行（所有者が sudo で 1 回のみ実行）
 ```bash
 cd ~/isolation-study
-sudo bash phase3/run_phase3_evo.sh
+sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -rf \"$S\"" EXIT; install -o root -g root -m 0700 phase3/stage_and_run.sh "$S/stage_and_run.sh"; echo "c77fc68edc3f052ac177178b9272cc5f1e052894c1449bd2b4025a282d4b6ed5  $S/stage_and_run.sh" | sha256sum -c -; bash "$S/stage_and_run.sh" --src "$PWD" --stage-dir "$S"'
 ```
 
 **`run_phase3_evo.sh` が自動実行する全 10 段階（各段階ログとサマリーは `results/phase3_evo_run_<日時>/` に保存）**:
@@ -85,7 +93,7 @@ sudo bash phase3/run_phase3_evo.sh
 
 **途中失敗時の安全停止仕様**:
 - デフォルト（`--on-failure rollback`）では、途中のいずれかの段階で失敗した場合に自動で `phase3/rollback_evo.sh --remove` を実行して未導入状態へ切り戻し、`Final host state: ROLLED_BACK` およびホスト状態スナップショット（ファイル有無・`aa-status`・`sysctl`）を明示して停止する。
-- 調査のため配置状態を残して停止したい場合は `sudo bash phase3/run_phase3_evo.sh --on-failure keep` を指定でき、その場合は `Final host state: INSTALLED_UNVERIFIED`（または `PARTIAL_KEPT`）を明示して停止する。
+- 調査のため配置状態を残して停止したい場合は、上記 1 コマンド末尾の `stage_and_run.sh` 引数に `-- --on-failure keep` を追加して実行でき、その場合は `Final host state: INSTALLED_UNVERIFIED`（または `PARTIAL_KEPT`）を明示して停止する。
 - 期待結果: 全 10 段階が `PASS` となり、`Final host state: INSTALLED_AND_VERIFIED (全10段階合格・導入済み)` で終了コード `0` を返すこと。
 
 ---
@@ -136,11 +144,12 @@ NEON_SANDBOX_LAUNCHER=/usr/local/libexec/neon-sandbox/neon-sandbox-launcher \
 
 ## 4. 【個別手動実行（参考・フォールバック）】切り戻し・復旧の個別コマンド
 
-通常は **手順 2.2 の `sudo bash phase3/run_phase3_evo.sh`（1 回のみ）** が以下の全段階を自動で実行するため、個別に複数回 `sudo` を実行する必要はない。障害調査や運用後の完全撤去など、個別ステップのみを手動実行したい場合は既存の単体スクリプトをそのまま使用できる。
+通常は **手順 2.2 の検証済み単一 `sudo` コマンド（1 回のみ）** が以下の全段階を自動で実行するため、個別に複数回 `sudo` を実行する必要はない。障害調査や運用後の完全撤去など、個別ステップのみを手動実行したい場合も、SWARM-ADV-12 対策のため必ず `stage_and_run.sh` 経由（`--target rollback_evo.sh` または `--target install_evo.sh`）で実行する（ホーム配下からの直接 `sudo bash` はパス保護ガードにより拒否される）。
 
 ### Step 4-1: プロファイルのみアンロード（所有者・sudo）
 ```bash
-sudo bash phase3/rollback_evo.sh --unload-only
+cd ~/isolation-study
+sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -rf \"$S\"" EXIT; install -o root -g root -m 0700 phase3/stage_and_run.sh "$S/stage_and_run.sh"; echo "c77fc68edc3f052ac177178b9272cc5f1e052894c1449bd2b4025a282d4b6ed5  $S/stage_and_run.sh" | sha256sum -c -; bash "$S/stage_and_run.sh" --src "$PWD" --stage-dir "$S" --target rollback_evo.sh -- --unload-only'
 ```
 
 ### Step 4-2: fail-closed（終了コード 77）確認（もち側・一般ユーザー）
@@ -152,7 +161,8 @@ bash phase3/verify_evo.sh --mode post-unload
 ### Step 4-3: 再ロードによる復旧確認（所有者・sudo → もち側・一般ユーザー）
 ```bash
 # 所有者:
-sudo bash phase3/rollback_evo.sh --reload
+cd ~/isolation-study
+sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -rf \"$S\"" EXIT; install -o root -g root -m 0700 phase3/stage_and_run.sh "$S/stage_and_run.sh"; echo "c77fc68edc3f052ac177178b9272cc5f1e052894c1449bd2b4025a282d4b6ed5  $S/stage_and_run.sh" | sha256sum -c -; bash "$S/stage_and_run.sh" --src "$PWD" --stage-dir "$S" --target rollback_evo.sh -- --reload'
 ```
 ```bash
 # もち側:
@@ -163,14 +173,15 @@ bash phase3/verify_evo.sh --mode post-reload
 ### Step 4-4: 完全切り戻し（原状回復）と確認（検証終了後または完全ロールバックテスト時）
 ```bash
 # 所有者:
-sudo bash phase3/rollback_evo.sh --remove
+cd ~/isolation-study
+sudo bash -c 'set -euo pipefail; S=$(mktemp -d /run/neon-p3.XXXXXX); trap "rm -rf \"$S\"" EXIT; install -o root -g root -m 0700 phase3/stage_and_run.sh "$S/stage_and_run.sh"; echo "c77fc68edc3f052ac177178b9272cc5f1e052894c1449bd2b4025a282d4b6ed5  $S/stage_and_run.sh" | sha256sum -c -; bash "$S/stage_and_run.sh" --src "$PWD" --stage-dir "$S" --target rollback_evo.sh -- --remove'
 ```
 ```bash
 # もち側:
 bash phase3/verify_evo.sh --mode post-remove
 ```
 - 期待結果: 両ファイルが存在しないこと、`aa-status` に `neon-sandbox-launcher` が残らないこと、`sysctl == 1`、`unshare -Ur` が EPERM で失敗すること、本番ポート正常。
-- ※完全削除テスト後に再度配置状態へ戻す場合は、手順 2.2（`sudo bash phase3/install_evo.sh`）を 1 回実行するだけで復旧できる。
+- ※完全削除テスト後に再度配置状態へ戻す場合は、`--target install_evo.sh` を指定して同様に 1 回実行するだけで復旧できる。
 
 ---
 
@@ -201,3 +212,4 @@ bash phase3/verify_evo.sh --mode post-remove
 | プロファイルアンロード→rc=77・削除→原状回復・再ロード→復旧→再導入 | **未検証（EVO 実機必須）** | `run_phase3_evo.sh` の段階 03〜10 で自動検証 |
 | 本番 LLM サービス（`127.0.0.1:18080〜18082`）への無影響とポート遮断 | **未検証（EVO 実機必須）** | V01 / V06 / V09 で検証 |
 | `neon-sandbox.slice` 合算上限（`MemoryHigh=1800M` / `MemoryMax=2G`）の実負荷発動 | K8（WSL2）で事前確認（WSL2 制約で `oom_kill` 未到達の場合は観測データ記録） | EVO 実機（V07）で `max`/`oom`/`oom_kill >= 1` とワーカー強制終了を検証 |
+| SWARM-ADV-12 すり替え攻撃耐性（事前改ざん・マニフェスト改ざん・symlink・実行中ソース上書き・パス保護ガード） | K8 で自動テスト実施（`tests/test_adv12_tamper.sh`、非 root 範囲） | EVO 実機で実際の `uid=0`＋`/run`（`root:root 0755`）上のステージング・自動削除・ログ書き出しを検証 |
