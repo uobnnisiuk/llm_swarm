@@ -1,0 +1,27 @@
+# User-level systemd slice to bound aggregate resources across ALL concurrent
+# neon_sandbox instances so they cannot impact the production LLM inference service.
+#
+# User-space installation (no root/approval required):
+#   mkdir -p ~/.config/systemd/user
+#   cp systemd/neon-sandbox.slice ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+
+[Unit]
+Description=Aggregate resource slice for neon_sandbox instances
+
+[Slice]
+# Aggregate caps for all parallel sandboxes combined (adjust per EVO-X3 RAM/CPU budget).
+# Keep MemoryHigh close to MemoryMax (~88%) when MemorySwapMax=0:
+# a wide gap (e.g. 1G vs 2G) causes cgroup v2 over-high penalty sleeps on anonymous
+# allocations to stall workloads indefinitely before reaching MemoryMax OOM kill.
+MemoryAccounting=yes
+MemoryHigh=1800M
+MemoryMax=2G
+MemorySwapMax=0
+
+CPUAccounting=yes
+CPUWeight=10
+CPUQuota=100%
+
+TasksAccounting=yes
+TasksMax=256
