@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
+import json
 import subprocess
 import tempfile
 import unittest
@@ -10,18 +13,20 @@ from pathlib import Path
 
 import yaml
 
+from orchestrator.backup_bundle import BackupStatusCode, GenerationBackupManager
 from orchestrator.cloud_review_client import (
     CloudReviewClient,
     InMemoryMockTransport,
     RemoteComment,
 )
-from orchestrator.config import load_experiment_freeze
+from orchestrator.config import build_freeze_manifest, load_experiment_freeze
 from orchestrator.db import SwarmDB, utc_now_iso
 from orchestrator.evaluator import IndependentEvaluator
 from orchestrator.execution_backend import LocalSubprocessBackend
 from orchestrator.gate1_runner import Gate1Runner
 from orchestrator.idempotency import compute_idem_key
 from orchestrator.llm_client import GenerationRequest, GenerationResponse, MockLLMClient
+from orchestrator.main import cli_main
 from orchestrator.models import (
     AgentVerdict,
     Arm,
@@ -34,13 +39,14 @@ from orchestrator.models import (
     RunState,
     TaskRecord,
 )
-from orchestrator.scheduler import ExperimentScheduler
+from orchestrator.scheduler import ExperimentScheduler, reconcile_on_startup
 from orchestrator.state_machine import RunExecutionHooks, RunStateMachine
 from orchestrator.sync_backup import LedgerIntegrityError, LedgerSyncBackup
 from scripts.snapshot_builder import build_stripped_tarball
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PROTECTED_FILE = REPO_ROOT / "config" / "protected_paths.txt"
+FREEZE_YAML = REPO_ROOT / "config" / "experiment_freeze.yaml"
 
 
 def _git_ls_files(ledger_dir: Path, *paths: str) -> set[str]:
@@ -141,11 +147,62 @@ class TestAdv18EvidenceCommit(unittest.TestCase):
                 hidden_eval_dir=str(self.hidden_dir),
             )
         )
-        self.freeze_cfg = load_experiment_freeze(REPO_ROOT / "config" / "experiment_freeze.yaml")
+        self.freeze_cfg = load_experiment_freeze(FREEZE_YAML)
 
     def tearDown(self) -> None:
         self.db.close()
         self.tmp.cleanup()
+
+    def _write_node_paths(
+        self,
+        *,
+        backup_target: str,
+        mirror_remote: str,
+        staging_dir: Path,
+    ) -> Path:
+        cfg_path = self.base / "node_paths.yaml"
+        cfg_path.write_text(
+            yaml.safe_dump(
+                {
+                    "control_plane": {
+                        "base_dir": str(self.base),
+                        "db_path": str(self.db.db_path),
+                        "ledger_repo_dir": str(self.sync.ledger_repo_dir),
+                        "hidden_assets_dir": str(self.base / "hidden_assets"),
+                        "protected_paths_file": str(PROTECTED_FILE),
+                        "gate1_profiles_dir": str(REPO_ROOT / "config" / "gate1_profiles"),
+                        "readonly_source_repo": "",
+                    },
+                    "compute_plane_mode_a": {
+                        "host": "evo-x3",
+                        "container_runtime": "docker",
+                        "dotnet_image": "mcr.microsoft.com/dotnet/sdk:8.0",
+                        "nuget_cache_dir": str(self.base / "nuget"),
+                        "snapshots_dir": str(self.snaps),
+                        "workdirs_root": str(self.base / "workdirs"),
+                        "strata_endpoint": "http://localhost:8080/v1/chat/completions",
+                    },
+                    "compute_plane_mode_b": {
+                        "host": "k8-plus",
+                        "ssh_target": "",
+                        "container_runtime": "docker",
+                        "dotnet_image": "mcr.microsoft.com/dotnet/sdk:8.0",
+                        "nuget_cache_dir": str(self.base / "nuget"),
+                        "snapshots_dir": str(self.snaps),
+                        "workdirs_root": str(self.base / "workdirs"),
+                    },
+                    "gateway_and_backup": {
+                        "isolated_github_repo": "",
+                        "backup_git_mirror_remote": mirror_remote,
+                        "backup_sqlite_rsync_target": backup_target,
+                        "backup_staging_dir": str(staging_dir),
+                        "review_request_label": "swarm-review-requested",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        return cfg_path
 
     def _run_g2_to_approve(self, sync: LedgerSyncBackup, run_prefix: str) -> RunRecord:
         transport = InMemoryMockTransport()
@@ -510,6 +567,221 @@ class TestAdv18EvidenceCommit(unittest.TestCase):
         self.assertIn(run_id, err_msg)
         self.assertIn(cand_id, err_msg)
         self.assertIn(missing_rel, err_msg)
+
+    def test_t5_cli_backup_sweeps_untracked_evidence_and_restores_cleanly(self) -> None:
+        run_id = "run-t5"
+        cand_id = "cand-t5-1"
+        _, patch_sha = self._seed_completed_run_for_eval(run_id, cand_id)
+
+        # Simulate SIGKILL window: DB rows exist and evidence files exist on disk, but neither is git-tracked.
+        eval_log_rel = f"audit/eval_{cand_id}.log"
+        eval_log_abs = self.sync.ledger_repo_dir / eval_log_rel
+        eval_log_abs.parent.mkdir(parents=True, exist_ok=True)
+        eval_log_abs.write_text("status=EVALUATED\nindependent_verdict=PASS\n", encoding="utf-8")
+        self.db.insert_independent_evaluation(
+            IndependentEvaluationRecord(
+                candidate_id=cand_id,
+                run_id=run_id,
+                evaluated_patch_sha256=patch_sha,
+                hidden_tests_passed=1,
+                ci_full_harness_passed=1,
+                spec_coverage_score=None,
+                minimality_score=None,
+                root_cause_score=None,
+                independent_verdict="PASS",
+                evaluator_log_path=eval_log_rel,
+                evaluated_at=utc_now_iso(),
+            )
+        )
+
+        review_rel = "reviews/rev-untracked-t5.md"
+        review_abs = self.sync.ledger_repo_dir / review_rel
+        review_abs.parent.mkdir(parents=True, exist_ok=True)
+        review_abs.write_text("# raw review written before crash\n", encoding="utf-8")
+        self.db.insert_cloud_review(
+            CloudReviewRecord(
+                review_id="rev-untracked-t5",
+                run_id=run_id,
+                candidate_id=cand_id,
+                reviewed_patch_sha256=patch_sha,
+                reviewer_model_id="gemini-task-agent",
+                decision="APPROVE",
+                confidence="high",
+                remote_comment_id="c-t5-1",
+                raw_review_path=review_rel,
+                wait_time_sec=1.0,
+                is_hash_valid=1,
+                created_at=utc_now_iso(),
+            )
+        )
+
+        self.assertTrue(eval_log_abs.is_file())
+        self.assertTrue(review_abs.is_file())
+        tracked_before = _git_ls_files(self.sync.ledger_repo_dir)
+        self.assertNotIn(eval_log_rel, tracked_before)
+        self.assertNotIn(review_rel, tracked_before)
+        head_before = self.sync.head_sha()
+
+        mirror_bare = self.base / "backup_t5" / "ledger_repo.git"
+        mirror_bare.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["git", "init", "--bare", str(mirror_bare)],
+            check=True,
+            capture_output=True,
+        )
+        target_dir = self.base / "backup_t5" / "target"
+        staging_dir = self.base / "backup_t5" / "staging"
+        np_path = self._write_node_paths(
+            backup_target=str(target_dir),
+            mirror_remote=str(mirror_bare),
+            staging_dir=staging_dir,
+        )
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli_main(
+                [
+                    "--freeze-config",
+                    str(FREEZE_YAML),
+                    "--node-paths",
+                    str(np_path),
+                    "backup",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertTrue(payload["result"]["confirmed"])
+        self.assertEqual(payload["result"]["status"], BackupStatusCode.CONFIRMED.value)
+
+        tracked_after = _git_ls_files(self.sync.ledger_repo_dir)
+        self.assertIn(eval_log_rel, tracked_after)
+        self.assertIn(review_rel, tracked_after)
+
+        head_after = self.sync.head_sha()
+        self.assertNotEqual(head_after, head_before)
+
+        generation_id = payload["result"]["generation_id"]
+        self.assertIsNotNone(generation_id)
+        dest_gen_dir = target_dir / str(generation_id)
+        git_head_doc = json.loads((dest_gen_dir / "git_head.json").read_text(encoding="utf-8"))
+        self.assertEqual(git_head_doc["git_head_sha"], head_after)
+        self.assertEqual(payload["result"]["git_head_sha"], head_after)
+
+        ok, msg, _ = GenerationBackupManager.verify_bundle_directory(dest_gen_dir)
+        self.assertTrue(ok, msg)
+
+        restore_ledger_dir = self.base / "restored_t5" / "ledger_repo"
+        restore_db_path = self.base / "restored_t5" / "swarm.db"
+        restored_db, restored_sync = LedgerSyncBackup.restore_from_backup(
+            mirror_bare,
+            dest_gen_dir / "swarm.db",
+            restore_ledger_dir,
+            restore_db_path,
+        )
+        try:
+            report = reconcile_on_startup(restored_db, restored_sync)
+            self.assertGreaterEqual(len(report.checked_git_shas), 1)
+
+            restored_cands = restored_db.list_candidates_for_run(run_id)
+            expected_review_paths: list[str] = []
+            expected_eval_paths: list[str] = []
+            for cand in restored_cands:
+                for rev in restored_db.list_cloud_reviews(cand.candidate_id):
+                    expected_review_paths.append(rev.raw_review_path)
+                ev = restored_db.get_independent_evaluation(cand.candidate_id)
+                if ev is not None:
+                    expected_eval_paths.append(ev.evaluator_log_path)
+
+            self.assertEqual(expected_review_paths, [review_rel])
+            self.assertEqual(expected_eval_paths, [eval_log_rel])
+
+            tracked_restored = _git_ls_files(restore_ledger_dir)
+            for rel_path in expected_review_paths + expected_eval_paths:
+                self.assertTrue(
+                    (restore_ledger_dir / rel_path).is_file(),
+                    f"Missing restored evidence file: {rel_path}",
+                )
+                self.assertIn(rel_path, tracked_restored)
+            restored_sync.verify_integrity_fail_closed()
+        finally:
+            restored_db.close()
+
+    def test_t6_generation_bundle_backup_and_restore_preserves_evidence(self) -> None:
+        mirror_bare = self.base / "backup_t6" / "ledger_repo.git"
+        mirror_bare.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["git", "init", "--bare", str(mirror_bare)],
+            check=True,
+            capture_output=True,
+        )
+        staging_dir = self.base / "backup_t6" / "staging"
+        target_dir = self.base / "backup_t6" / "target"
+
+        run = self._run_g2_to_approve(self.sync, run_prefix="t6")
+        evaluator = IndependentEvaluator(
+            db=self.db,
+            sync_backup=self.sync,
+            backend=LocalSubprocessBackend(),
+            snapshots_dir=self.snaps,
+        )
+        ev_records = evaluator.evaluate_run(run.run_id)
+        self.assertGreaterEqual(len(ev_records), 2)
+
+        final_run = self.db.get_run(run.run_id)
+        self.assertIsNotNone(final_run)
+        self.assertEqual(final_run.state, RunState.EVALUATED.value)
+
+        backup_mgr = GenerationBackupManager(
+            db=self.db,
+            ledger_repo_dir=self.sync.ledger_repo_dir,
+            staging_dir=staging_dir,
+            backup_target=str(target_dir),
+            mirror_git_remote=str(mirror_bare),
+        )
+        freeze_manifest = build_freeze_manifest(FREEZE_YAML, PROTECTED_FILE)
+        res = backup_mgr.create_and_transfer_bundle(freeze_manifest=freeze_manifest)
+        self.assertTrue(res.confirmed)
+        self.assertEqual(res.status, BackupStatusCode.CONFIRMED.value)
+        self.assertIsNotNone(res.generation_id)
+        self.assertEqual(res.git_head_sha, self.sync.head_sha())
+
+        dest_gen_dir = target_dir / str(res.generation_id)
+        ok, msg, _ = GenerationBackupManager.verify_bundle_directory(dest_gen_dir)
+        self.assertTrue(ok, msg)
+
+        restore_ledger_dir = self.base / "restored_t6" / "ledger_repo"
+        restore_db_path = self.base / "restored_t6" / "swarm.db"
+        restored_db, restored_sync = LedgerSyncBackup.restore_from_backup(
+            mirror_bare,
+            dest_gen_dir / "swarm.db",
+            restore_ledger_dir,
+            restore_db_path,
+        )
+        try:
+            restored_cands = restored_db.list_candidates_for_run(run.run_id)
+            expected_review_paths: list[str] = []
+            expected_eval_paths: list[str] = []
+            for cand in restored_cands:
+                for rev in restored_db.list_cloud_reviews(cand.candidate_id):
+                    expected_review_paths.append(rev.raw_review_path)
+                ev = restored_db.get_independent_evaluation(cand.candidate_id)
+                if ev is not None:
+                    expected_eval_paths.append(ev.evaluator_log_path)
+
+            self.assertGreaterEqual(len(expected_review_paths), 2)
+            self.assertGreaterEqual(len(expected_eval_paths), 2)
+
+            tracked_restored = _git_ls_files(restore_ledger_dir)
+            for rel_path in expected_review_paths + expected_eval_paths:
+                self.assertTrue(
+                    (restore_ledger_dir / rel_path).is_file(),
+                    f"Missing restored evidence file: {rel_path}",
+                )
+                self.assertIn(rel_path, tracked_restored)
+            restored_sync.verify_integrity_fail_closed()
+            reconcile_on_startup(restored_db, restored_sync)
+        finally:
+            restored_db.close()
 
 
 if __name__ == "__main__":

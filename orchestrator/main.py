@@ -292,6 +292,7 @@ def cli_main(argv: list[str] | None = None) -> int:
                 print(json.dumps(backup_mgr.get_backup_status().to_dict(), indent=2))
                 return 0
             sync.verify_integrity_fail_closed()
+            sync._sweep_and_verify_tracked_evidence_files()
             freeze_manifest = build_registered_tasks_freeze_manifest(
                 args.freeze_config,
                 args.node_paths,
