@@ -13,12 +13,16 @@
  *  - Read-only system bind mounts; only /tmp (tmpfs) and /workspace are writable.
  *  - Environment sanitization (clearenv).
  *  - Full capability drop + PR_SET_NO_NEW_PRIVS.
- *  - Landlock LSM (defense-in-depth, ABI v1+ when kernel supports it).
- *  - Seccomp-BPF filter blocking nested userns (unshare, setns, clone(CLONE_NEWUSER))
+ *  - Landlock LSM (fail-closed, ABI v1+ required).
+ *  - Seccomp-BPF filter blocking nested userns (unshare, setns, clone(CLONE_NEWUSER),
+ *    clone3 -> ENOSYS), x32 ABI syscalls, new mount API (fsopen/fsmount/etc.),
  *    and high-risk kernel attack surface syscalls (io_uring, bpf, ptrace, etc.).
+ *  - Session detachment (setsid) and closing inherited fds >= 3 before exec.
+ *  - Fail-closed capability drop and Landlock LSM enforcement.
  */
 
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -449,8 +453,17 @@ static void drop_all_capabilities(void) {
             if (errno == EINVAL) {
                 break;
             }
+            die_errno("prctl(PR_CAPBSET_DROP)");
         }
     }
+
+#ifdef PR_CAP_AMBIENT
+    if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0) {
+        if (errno != EINVAL) {
+            die_errno("prctl(PR_CAP_AMBIENT_CLEAR_ALL)");
+        }
+    }
+#endif
 
     struct __user_cap_header_struct hdr;
     struct __user_cap_data_struct data[2];
@@ -463,27 +476,74 @@ static void drop_all_capabilities(void) {
     }
 }
 
+static void close_inherited_fds(void) {
+#ifdef __NR_close_range
+    if (syscall(__NR_close_range, 3U, ~0U, 0U) == 0) {
+        return;
+    }
+    if (errno != ENOSYS && errno != EINVAL) {
+        die_errno("close_range");
+    }
+#endif
+    /* Fallback for kernels without close_range: close via /proc/self/fd */
+    DIR *dir = opendir("/proc/self/fd");
+    if (dir != NULL) {
+        int dir_fd = dirfd(dir);
+        struct dirent *ent;
+        while ((ent = readdir(dir)) != NULL) {
+            if (ent->d_name[0] < '0' || ent->d_name[0] > '9') {
+                continue;
+            }
+            char *end = NULL;
+            long fd = strtol(ent->d_name, &end, 10);
+            if (end != NULL && *end == '\0' && fd >= 3 && fd != dir_fd && fd <= INT_MAX) {
+                close((int)fd);
+            }
+        }
+        closedir(dir);
+        return;
+    }
+    long max_fd = sysconf(_SC_OPEN_MAX);
+    if (max_fd < 0 || max_fd > 65536) {
+        max_fd = 65536;
+    }
+    for (int fd = 3; fd < (int)max_fd; fd++) {
+        close(fd);
+    }
+}
+
 #if defined(HAVE_LANDLOCK_HEADER) && defined(__NR_landlock_create_ruleset) && \
     defined(__NR_landlock_add_rule) && defined(__NR_landlock_restrict_self)
 
 static void landlock_allow_path(int ruleset_fd, const char *path, uint64_t access_rights) {
     int fd = open(path, O_PATH | O_CLOEXEC);
     if (fd < 0) {
-        return;
+        if (errno == ENOENT) {
+            return;
+        }
+        die_errno("landlock open path");
     }
     struct landlock_path_beneath_attr attr;
     memset(&attr, 0, sizeof(attr));
     attr.allowed_access = access_rights;
     attr.parent_fd = fd;
-    (void)syscall(__NR_landlock_add_rule, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, &attr, 0);
+    if (syscall(__NR_landlock_add_rule, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, &attr, 0) != 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        die_errno("landlock_add_rule");
+    }
     close(fd);
 }
 
 static void apply_landlock(int has_workdir) {
     long abi = syscall(__NR_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
     if (abi < 1) {
-        /* Kernel does not have Landlock enabled; skip defense-in-depth layer */
-        return;
+        if (abi < 0) {
+            die_errno("landlock unavailable (fail-closed)");
+        }
+        fprintf(stderr, "neon-sandbox-launcher: landlock ABI < 1 (fail-closed)\n");
+        _exit(EXIT_SETUP_ERR);
     }
 
     uint64_t handled_fs =
@@ -507,7 +567,7 @@ static void apply_landlock(int has_workdir) {
 
     int ruleset_fd = (int)syscall(__NR_landlock_create_ruleset, &ruleset_attr, sizeof(ruleset_attr), 0);
     if (ruleset_fd < 0) {
-        return;
+        die_errno("landlock_create_ruleset");
     }
 
     uint64_t ro_exec =
@@ -544,20 +604,25 @@ static void apply_landlock(int has_workdir) {
     close(ruleset_fd);
 }
 #else
-static void apply_landlock(int has_workdir) {
-    (void)has_workdir;
-}
+#error "Landlock kernel headers and syscall numbers are required for fail-closed build"
 #endif
 
 static void apply_seccomp_filter(void) {
-    struct sock_filter filter[160];
+    struct sock_filter filter[256];
     size_t n = 0;
 
-    #define EMIT(stmt) do { filter[n++] = (stmt); } while (0)
-    #define DENY_SYSCALL(nr) do { \
-        EMIT((struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(nr), 0, 1)); \
-        EMIT((struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA))); \
+    #define EMIT(stmt) do { \
+        if (n >= sizeof(filter) / sizeof(filter[0])) { \
+            fprintf(stderr, "neon-sandbox-launcher: seccomp filter overflow\n"); \
+            _exit(EXIT_SETUP_ERR); \
+        } \
+        filter[n++] = (stmt); \
     } while (0)
+    #define DENY_SYSCALL_ERRNO(nr, err) do { \
+        EMIT((struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(nr), 0, 1)); \
+        EMIT((struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ((err) & SECCOMP_RET_DATA))); \
+    } while (0)
+    #define DENY_SYSCALL(nr) DENY_SYSCALL_ERRNO((nr), EPERM)
 
     /* Verify architecture */
     EMIT((struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, arch)));
@@ -566,6 +631,12 @@ static void apply_seccomp_filter(void) {
 
     /* Load syscall number */
     EMIT((struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, nr)));
+
+#ifdef __x86_64__
+    /* Reject x32 ABI syscalls (bit 30 set: nr >= 0x40000000) */
+    EMIT((struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000U, 0, 1));
+    EMIT((struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL));
+#endif
 
     /* Block clone(CLONE_NEWUSER) specifically while allowing normal fork/threads */
 #ifdef __NR_clone
@@ -578,7 +649,14 @@ static void apply_seccomp_filter(void) {
     EMIT((struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, nr)));
 #endif
 
-    /* Block nested namespaces and mount manipulation */
+    /* Block clone3 with ENOSYS so glibc cleanly falls back to clone() (which blocks CLONE_NEWUSER) */
+#ifdef __NR_clone3
+    DENY_SYSCALL_ERRNO(__NR_clone3, ENOSYS);
+#else
+    DENY_SYSCALL_ERRNO(435, ENOSYS);
+#endif
+
+    /* Block nested namespaces and mount manipulation (legacy + new mount API) */
 #ifdef __NR_unshare
     DENY_SYSCALL(__NR_unshare);
 #endif
@@ -596,6 +674,27 @@ static void apply_seccomp_filter(void) {
 #endif
 #ifdef __NR_chroot
     DENY_SYSCALL(__NR_chroot);
+#endif
+#ifdef __NR_open_tree
+    DENY_SYSCALL(__NR_open_tree);
+#endif
+#ifdef __NR_move_mount
+    DENY_SYSCALL(__NR_move_mount);
+#endif
+#ifdef __NR_fsopen
+    DENY_SYSCALL(__NR_fsopen);
+#endif
+#ifdef __NR_fsconfig
+    DENY_SYSCALL(__NR_fsconfig);
+#endif
+#ifdef __NR_fsmount
+    DENY_SYSCALL(__NR_fsmount);
+#endif
+#ifdef __NR_fspick
+    DENY_SYSCALL(__NR_fspick);
+#endif
+#ifdef __NR_mount_setattr
+    DENY_SYSCALL(__NR_mount_setattr);
 #endif
 
     /* Block high-risk kernel attack surface syscalls */
@@ -670,6 +769,7 @@ static void apply_seccomp_filter(void) {
     EMIT((struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
 
     #undef DENY_SYSCALL
+    #undef DENY_SYSCALL_ERRNO
     #undef EMIT
 
     struct sock_fprog prog;
@@ -682,9 +782,15 @@ static void apply_seccomp_filter(void) {
 }
 
 static void usage(const char *argv0) {
+#ifdef NEON_SANDBOX_ALLOW_DIAGNOSTIC_FLAGS
     fprintf(stderr,
             "Usage: %s [--workdir <dir>] [--tmpfs-size <size>] [--no-seccomp] [--no-landlock] -- <cmd> [args...]\n",
             argv0);
+#else
+    fprintf(stderr,
+            "Usage: %s [--workdir <dir>] [--tmpfs-size <size>] -- <cmd> [args...]\n",
+            argv0);
+#endif
     exit(EXIT_USAGE);
 }
 
@@ -706,12 +812,14 @@ int main(int argc, char **argv) {
             cfg.workdir = argv[++i];
         } else if (strcmp(argv[i], "--tmpfs-size") == 0 && i + 1 < argc) {
             cfg.tmpfs_size = argv[++i];
+#ifdef NEON_SANDBOX_ALLOW_DIAGNOSTIC_FLAGS
         } else if (strcmp(argv[i], "--no-seccomp") == 0) {
             cfg.enable_seccomp = 0;
             fprintf(stderr, "WARNING: --no-seccomp is for diagnostics only\n");
         } else if (strcmp(argv[i], "--no-landlock") == 0) {
             cfg.enable_landlock = 0;
             fprintf(stderr, "WARNING: --no-landlock is for diagnostics only\n");
+#endif
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             usage(argv[0]);
         } else {
@@ -814,6 +922,11 @@ int main(int argc, char **argv) {
         }
         close(p2c[0]);
 
+        /* Detach from caller's controlling terminal / session */
+        if (setsid() < 0) {
+            die_errno("setsid");
+        }
+
         const char *host = "neon-sandbox";
         if (sethostname(host, strlen(host)) != 0) {
             die_errno("sethostname");
@@ -830,6 +943,9 @@ int main(int argc, char **argv) {
         while (write(c2p[1], &ready, 1) < 0 && errno == EINTR) {
         }
         close(c2p[1]);
+
+        /* Close all inherited file descriptors >= 3 before dropping privileges / exec */
+        close_inherited_fds();
 
         if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
             die_errno("prctl(PR_SET_NO_NEW_PRIVS)");

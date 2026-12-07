@@ -189,7 +189,7 @@ else
   fail "T06_uts_hostname" "rc=${RC}, sb_hn='${SB_HN}'"
 fi
 
-# T07: Seccomp-BPF blocks nested unshare(CLONE_NEWUSER)
+# T07: Seccomp-BPF blocks nested unshare(CLONE_NEWUSER) and clone3(CLONE_NEWUSER) (SWARM-ADV-14)
 if command -v unshare >/dev/null 2>&1; then
   UNSHARE_OUT="$("${LAUNCHER}" -- unshare -U /bin/true 2>&1)"
   RC=$?
@@ -200,6 +200,64 @@ if command -v unshare >/dev/null 2>&1; then
   fi
 else
   skip "T07_seccomp_block_unshare" "unshare binary not found on host"
+fi
+
+# T07b: Seccomp-BPF blocks clone3(CLONE_NEWUSER) with ENOSYS while allowing normal threads
+if command -v python3 >/dev/null 2>&1; then
+  CLONE3_OUT="$("${LAUNCHER}" -- python3 -c '
+import ctypes, errno, os, threading
+
+libc = ctypes.CDLL(None, use_errno=True)
+SYS_clone3 = 435  # x86_64 and aarch64
+CLONE_NEWUSER = 0x10000000
+
+class clone_args(ctypes.Structure):
+    _fields_ = [
+        ("flags", ctypes.c_uint64),
+        ("pidfd", ctypes.c_uint64),
+        ("child_tid", ctypes.c_uint64),
+        ("parent_tid", ctypes.c_uint64),
+        ("exit_signal", ctypes.c_uint64),
+        ("stack", ctypes.c_uint64),
+        ("stack_size", ctypes.c_uint64),
+        ("tls", ctypes.c_uint64),
+        ("set_tid", ctypes.c_uint64),
+        ("set_tid_size", ctypes.c_uint64),
+        ("cgroup", ctypes.c_uint64),
+    ]
+
+args = clone_args(flags=CLONE_NEWUSER, exit_signal=17)
+ctypes.set_errno(0)
+pid = libc.syscall(SYS_clone3, ctypes.byref(args), ctypes.sizeof(args))
+err = ctypes.get_errno()
+if pid == 0:
+    os._exit(99)
+if pid > 0:
+    os.waitpid(pid, 0)
+    print(f"CLONE3_BYPASS:pid={pid}")
+    raise SystemExit(1)
+if err not in (errno.ENOSYS, errno.EPERM):
+    print(f"CLONE3_UNEXPECTED_ERRNO:{err}")
+    raise SystemExit(2)
+
+# Verify normal pthread_create still succeeds via glibc clone() fallback
+ok = []
+t = threading.Thread(target=lambda: ok.append("THREAD_OK"))
+t.start()
+t.join()
+if ok != ["THREAD_OK"]:
+    print("THREAD_FAILED")
+    raise SystemExit(3)
+print(f"CLONE3_BLOCKED_ERRNO={err} THREAD_OK")
+' 2>&1)"
+  RC=$?
+  if [[ ${RC} -eq 0 && "${CLONE3_OUT}" == CLONE3_BLOCKED_ERRNO=*THREAD_OK* ]]; then
+    pass "T07b_seccomp_block_clone3" "clone3(CLONE_NEWUSER) blocked and normal threading works (${CLONE3_OUT})"
+  else
+    fail "T07b_seccomp_block_clone3" "rc=${RC}, out='${CLONE3_OUT}'"
+  fi
+else
+  skip "T07b_seccomp_block_clone3" "python3 not installed"
 fi
 
 # T08: System directories are read-only
