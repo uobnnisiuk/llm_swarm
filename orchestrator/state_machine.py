@@ -281,6 +281,33 @@ class RunStateMachine:
             finished_at = utc_now_iso()
             wall_sec = _elapsed_wall()
             local_pt, local_ct, cloud_pt, cloud_ct = _effective_token_metrics()
+            # SWARM-ADV-10 (SR-03 / SR-19): Transition any remaining PENDING_GATE2
+            # candidates to ABORTED_OPERATIONAL strictly at the COMPLETED_AGENT_PHASE
+            # completion boundary so resumable mid-run states keep PENDING_GATE2 intact.
+            aborted_candidate_ids: list[str] = []
+            aborted_reason = (
+                f"Run finalized with {verdict.value}: {reason}"
+                if reason
+                else f"Run finalized with {verdict.value}"
+            )[:500]
+            for cand in self.db.list_candidates_for_run(run_id):
+                if cand.disposition == CandidateDisposition.PENDING_GATE2.value:
+                    new_g2_decision = (
+                        Gate2Decision.ERROR.value
+                        if cand.gate2_decision == Gate2Decision.PENDING.value
+                        else None
+                    )
+                    self.db.update_candidate_disposition(
+                        cand.candidate_id,
+                        gate2_decision=new_g2_decision,
+                        disposition=CandidateDisposition.ABORTED_OPERATIONAL.value,
+                        rejection_reason=(
+                            cand.rejection_reason
+                            if cand.rejection_reason
+                            else aborted_reason
+                        ),
+                    )
+                    aborted_candidate_ids.append(cand.candidate_id)
             claim_payload = {
                 "schema_version": "claim-v1",
                 "run_id": run_id,
@@ -318,6 +345,7 @@ class RunStateMachine:
                     "selected_candidate_id": selected_candidate.candidate_id if selected_candidate else None,
                     "reason": reason,
                     "is_operational_failure": verdict.is_operational_failure,
+                    "aborted_candidate_ids": aborted_candidate_ids,
                 },
                 extra_paths=[claim_path],
                 agent_verdict=verdict.value,
