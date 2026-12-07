@@ -43,6 +43,8 @@ MODE="full"
 LOG_FILE=""
 SKIP_LLM_PORTS=0
 ALLOW_NON_RESTRICTED=0
+DEFER_V07=0
+V07_DEFER_REASON="Production LLM protection interaction risk (cgroup OOM kernel log can trigger host protection stop; 2026-12-07 decision; execute separately in planned maintenance window before production certification)"
 V04_TIMEOUT="${V04_TIMEOUT:-120}"
 V07_SINGLE_TIMEOUT="${V07_SINGLE_TIMEOUT:-30}"
 V07_PARALLEL_TIMEOUT="${V07_PARALLEL_TIMEOUT:-45}"
@@ -58,6 +60,7 @@ Options:
   --skip-llm-ports         Skip host 18080-18082 host-side health checks (for non-EVO local testing)
   --allow-non-restricted   Do not fail if sysctl userns != 1 (for non-EVO local testing)
   --v07-timeout SECS       Timeout in seconds for V07 parallel slice test (default: ${V07_PARALLEL_TIMEOUT})
+  --defer-v07              Explicitly defer V07 memory stress test (record DEFERRED without running it)
   -h, --help               Show this help
 EOF
   exit 64
@@ -71,6 +74,7 @@ while [[ $# -gt 0 ]]; do
     --skip-llm-ports) SKIP_LLM_PORTS=1; shift ;;
     --allow-non-restricted) ALLOW_NON_RESTRICTED=1; shift ;;
     --v07-timeout) V07_PARALLEL_TIMEOUT="$2"; shift 2 ;;
+    --defer-v07) DEFER_V07=1; shift ;;
     -h|--help) usage ;;
     *) usage ;;
   esac
@@ -94,6 +98,8 @@ exec > >(tee -a "${LOG_FILE}") 2>&1
 PASS_COUNT=0
 FAIL_COUNT=0
 SKIP_COUNT=0
+DEFERRED_COUNT=0
+DEFERRED_ITEMS=()
 
 TMP_DIR="$(mktemp -d /tmp/neon-phase3-verify-XXXXXX)"
 HOST_CANARY="${HOME}/.neon_phase3_canary_$$"
@@ -297,6 +303,12 @@ skip() {
   SKIP_COUNT=$((SKIP_COUNT + 1))
 }
 
+defer() {
+  echo "[DEFERRED] $1: $2"
+  DEFERRED_COUNT=$((DEFERRED_COUNT + 1))
+  DEFERRED_ITEMS+=("$1: $2")
+}
+
 info() {
   echo "[INFO] $*"
 }
@@ -379,6 +391,9 @@ echo "Host      : $(hostname) | $(uname -srm)"
 echo "User      : $(id)"
 echo "Launcher  : ${LAUNCHER}"
 echo "Log file  : ${LOG_FILE}"
+if [[ ${DEFER_V07} -eq 1 ]]; then
+  echo "V07 Defer : ENABLED (--defer-v07: ${V07_DEFER_REASON})"
+fi
 echo "================================================================="
 echo ""
 
@@ -401,7 +416,7 @@ if [[ "${MODE}" == "post-unload" ]]; then
   probe_host_llm_ports "R03_llm_ports_healthy"
   echo ""
   echo "=== SUMMARY (post-unload) ==="
-  echo "PASS=${PASS_COUNT} FAIL=${FAIL_COUNT} SKIP=${SKIP_COUNT}"
+  echo "PASS=${PASS_COUNT} FAIL=${FAIL_COUNT} SKIP=${SKIP_COUNT} DEFERRED=${DEFERRED_COUNT}"
   [[ ${FAIL_COUNT} -eq 0 ]] && exit 0 || exit 1
 fi
 
@@ -428,7 +443,7 @@ if [[ "${MODE}" == "post-remove" ]]; then
   probe_host_llm_ports "R04_llm_ports_healthy"
   echo ""
   echo "=== SUMMARY (post-remove) ==="
-  echo "PASS=${PASS_COUNT} FAIL=${FAIL_COUNT} SKIP=${SKIP_COUNT}"
+  echo "PASS=${PASS_COUNT} FAIL=${FAIL_COUNT} SKIP=${SKIP_COUNT} DEFERRED=${DEFERRED_COUNT}"
   [[ ${FAIL_COUNT} -eq 0 ]] && exit 0 || exit 1
 fi
 
@@ -456,7 +471,7 @@ if [[ "${MODE}" == "post-reload" ]]; then
   probe_host_llm_ports "R04_llm_ports_healthy"
   echo ""
   echo "=== SUMMARY (post-reload) ==="
-  echo "PASS=${PASS_COUNT} FAIL=${FAIL_COUNT} SKIP=${SKIP_COUNT}"
+  echo "PASS=${PASS_COUNT} FAIL=${FAIL_COUNT} SKIP=${SKIP_COUNT} DEFERRED=${DEFERRED_COUNT}"
   [[ ${FAIL_COUNT} -eq 0 ]] && exit 0 || exit 1
 fi
 
@@ -663,7 +678,9 @@ else
 fi
 
 # V07: Aggregate resource limit via systemd --user neon-sandbox.slice
-if command -v systemd-run >/dev/null 2>&1 && \
+if [[ ${DEFER_V07} -eq 1 ]]; then
+  defer "V07_aggregate_slice_limit" "Explicitly deferred via --defer-v07 (${V07_DEFER_REASON})"
+elif command -v systemd-run >/dev/null 2>&1 && \
    (systemctl --user is-system-running >/dev/null 2>&1 || [[ "$(systemctl --user is-system-running 2>/dev/null || true)" == "degraded" ]]) && \
    command -v python3 >/dev/null 2>&1; then
   # Install user-space slice (no sudo) and stop any stale instance so updated limits apply immediately
@@ -910,7 +927,24 @@ probe_host_llm_ports "V09_llm_post_test_health"
 echo ""
 echo "================================================================="
 echo "=== PHASE 3 VERIFICATION SUMMARY (mode=${MODE}) ==="
-echo "PASS=${PASS_COUNT} FAIL=${FAIL_COUNT} SKIP=${SKIP_COUNT}"
+echo "PASS=${PASS_COUNT} FAIL=${FAIL_COUNT} SKIP=${SKIP_COUNT} DEFERRED=${DEFERRED_COUNT}"
+if [[ ${FAIL_COUNT} -gt 0 ]]; then
+  if [[ ${DEFERRED_COUNT} -gt 0 ]]; then
+    echo "STATUS: FAILED (with ${DEFERRED_COUNT} deferred item(s))"
+  else
+    echo "STATUS: FAILED"
+  fi
+elif [[ ${DEFERRED_COUNT} -gt 0 ]]; then
+  echo "STATUS: PASSED_WITH_DEFERRED (延期項目あり — 全項目検証済みではありません)"
+else
+  echo "STATUS: PASSED"
+fi
+if [[ ${DEFERRED_COUNT} -gt 0 ]]; then
+  echo "Deferred items:"
+  for d_item in "${DEFERRED_ITEMS[@]}"; do
+    echo "  - ${d_item}"
+  done
+fi
 echo "Log saved to: ${LOG_FILE}"
 echo "================================================================="
 
