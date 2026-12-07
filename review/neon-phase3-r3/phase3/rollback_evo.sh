@@ -21,6 +21,7 @@ set -euo pipefail
 MODE="remove"
 DRY_RUN=0
 STAGE_ROOT=""
+CHECK_ROOT_PATH_GUARD=0
 
 usage() {
   cat >&2 <<EOF
@@ -47,6 +48,7 @@ while [[ $# -gt 0 ]]; do
       STAGE_ROOT="$2"
       shift 2
       ;;
+    --check-root-path-guard) CHECK_ROOT_PATH_GUARD=1; shift ;;
     -h|--help) usage ;;
     *) usage ;;
   esac
@@ -64,9 +66,48 @@ TARGET_PROFILE="${PREFIX}/etc/apparmor.d/neon-sandbox-launcher"
 log() { echo "[rollback_evo] $*"; }
 err() { echo "[rollback_evo][ERROR] $*" >&2; }
 
+assert_root_protected_path() {
+  local target="$1"
+  local cur="$target"
+  if [[ "${cur}" != /* || ! -e "${cur}" ]]; then
+    err "Protected path invalid or missing: ${cur}"
+    return 1
+  fi
+  while true; do
+    if [[ -L "${cur}" ]]; then
+      err "Refusing symlink in protected path hierarchy: ${cur}"
+      return 1
+    fi
+    local uid mode_oct
+    uid="$(stat -c '%u' "${cur}")"
+    mode_oct="$(stat -c '%a' "${cur}")"
+    if [[ "${uid}" -ne 0 ]]; then
+      err "Unsafe path '${cur}': owned by uid=${uid} (expected root uid=0). Run via verified stage_and_run.sh."
+      return 1
+    fi
+    if (( (8#${mode_oct} & 8#0022) != 0 )); then
+      err "Unsafe path '${cur}': mode=${mode_oct} is group/other writable. Run via verified stage_and_run.sh."
+      return 1
+    fi
+    [[ "${cur}" == "/" ]] && break
+    cur="$(dirname "${cur}")"
+  done
+  return 0
+}
+
+SELF_SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+if [[ ${CHECK_ROOT_PATH_GUARD} -eq 1 ]]; then
+  assert_root_protected_path "${SELF_SCRIPT_PATH}"
+  exit $?
+fi
+
 if [[ ${DRY_RUN} -eq 0 && -z "${STAGE_ROOT}" && "$(id -u)" -ne 0 ]]; then
-  err "This script must be run as root (use: sudo bash phase3/rollback_evo.sh --${MODE})."
+  err "This script must be run as root via the verified staging command (see phase3/RUNBOOK_PHASE3.md)."
   exit 1
+fi
+
+if [[ ${DRY_RUN} -eq 0 && -z "${STAGE_ROOT}" && "$(id -u)" -eq 0 ]]; then
+  assert_root_protected_path "${SELF_SCRIPT_PATH}"
 fi
 
 log "=== Phase 3 EVO-X3 Rollback / Profile Control (mode=${MODE}) ==="

@@ -38,6 +38,7 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 INSTALL_SCRIPT="${SCRIPT_DIR}/install_evo.sh"
 ROLLBACK_SCRIPT="${SCRIPT_DIR}/rollback_evo.sh"
 VERIFY_SCRIPT="${SCRIPT_DIR}/verify_evo.sh"
+MANIFEST_FILE="${SCRIPT_DIR}/MANIFEST.sha256"
 
 TARGET_BIN="/usr/local/libexec/neon-sandbox/neon-sandbox-launcher"
 TARGET_PROFILE="/etc/apparmor.d/neon-sandbox-launcher"
@@ -46,9 +47,11 @@ DRY_RUN=0
 ON_FAILURE="rollback"
 VERIFY_USER="${SUDO_USER:-}"
 LOG_DIR=""
+SAVE_LOGS_TO=""
 V07_TIMEOUT=""
 SKIP_LLM_PORTS=0
 ALLOW_NON_RESTRICTED=0
+CHECK_ROOT_PATH_GUARD=0
 
 usage() {
   cat >&2 <<EOF
@@ -85,6 +88,11 @@ while [[ $# -gt 0 ]]; do
       LOG_DIR="$2"
       shift 2
       ;;
+    --save-logs-to)
+      [[ $# -ge 2 ]] || usage
+      SAVE_LOGS_TO="$2"
+      shift 2
+      ;;
     --v07-timeout)
       [[ $# -ge 2 ]] || usage
       V07_TIMEOUT="$2"
@@ -93,6 +101,7 @@ while [[ $# -gt 0 ]]; do
     --dry-run) DRY_RUN=1; shift ;;
     --skip-llm-ports) SKIP_LLM_PORTS=1; shift ;;
     --allow-non-restricted) ALLOW_NON_RESTRICTED=1; shift ;;
+    --check-root-path-guard) CHECK_ROOT_PATH_GUARD=1; shift ;;
     -h|--help) usage ;;
     *) usage ;;
   esac
@@ -106,6 +115,41 @@ case "${ON_FAILURE}" in
     ;;
 esac
 
+assert_root_protected_path() {
+  local target="$1"
+  local cur="$target"
+  if [[ "${cur}" != /* || ! -e "${cur}" ]]; then
+    echo "[run_phase3_evo][ERROR] Protected path invalid or missing: ${cur}" >&2
+    return 1
+  fi
+  while true; do
+    if [[ -L "${cur}" ]]; then
+      echo "[run_phase3_evo][ERROR] Refusing symlink in protected path hierarchy: ${cur}" >&2
+      return 1
+    fi
+    local uid mode_oct
+    uid="$(stat -c '%u' "${cur}")"
+    mode_oct="$(stat -c '%a' "${cur}")"
+    if [[ "${uid}" -ne 0 ]]; then
+      echo "[run_phase3_evo][ERROR] Unsafe path '${cur}': owned by uid=${uid} (expected root uid=0). Run via verified stage_and_run.sh." >&2
+      return 1
+    fi
+    if (( (8#${mode_oct} & 8#0022) != 0 )); then
+      echo "[run_phase3_evo][ERROR] Unsafe path '${cur}': mode=${mode_oct} is group/other writable. Run via verified stage_and_run.sh." >&2
+      return 1
+    fi
+    [[ "${cur}" == "/" ]] && break
+    cur="$(dirname "${cur}")"
+  done
+  return 0
+}
+
+SELF_SCRIPT_PATH="${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
+if [[ ${CHECK_ROOT_PATH_GUARD} -eq 1 ]]; then
+  assert_root_protected_path "${SELF_SCRIPT_PATH}"
+  exit $?
+fi
+
 for f in "${INSTALL_SCRIPT}" "${ROLLBACK_SCRIPT}" "${VERIFY_SCRIPT}"; do
   if [[ ! -f "${f}" ]]; then
     echo "[run_phase3_evo][ERROR] Required script not found: ${f}" >&2
@@ -115,8 +159,18 @@ done
 
 if [[ ${DRY_RUN} -eq 0 ]]; then
   if [[ "$(id -u)" -ne 0 ]]; then
-    echo "[run_phase3_evo][ERROR] Live execution must be run as root via a single sudo command:" >&2
-    echo "  sudo bash phase3/run_phase3_evo.sh" >&2
+    echo "[run_phase3_evo][ERROR] Live execution must be run as root via the verified single sudo command (see phase3/RUNBOOK_PHASE3.md)." >&2
+    exit 1
+  fi
+
+  # SWARM-ADV-12: refuse live root execution from any user-writable path
+  for p in "${SELF_SCRIPT_PATH}" "${INSTALL_SCRIPT}" "${ROLLBACK_SCRIPT}" "${VERIFY_SCRIPT}" "${MANIFEST_FILE}"; do
+    if ! assert_root_protected_path "${p}"; then
+      exit 1
+    fi
+  done
+  if ! (cd "${ROOT_DIR}" && sha256sum -c phase3/MANIFEST.sha256 >/dev/null); then
+    echo "[run_phase3_evo][ERROR] MANIFEST.sha256 verification failed inside ${ROOT_DIR}; refusing to proceed." >&2
     exit 1
   fi
 
@@ -149,17 +203,44 @@ fi
 
 RUN_TS="$(date +%Y%m%d_%H%M%S)"
 if [[ -z "${LOG_DIR}" ]]; then
-  LOG_DIR="${ROOT_DIR}/results/phase3_evo_run_${RUN_TS}"
+  if [[ ${DRY_RUN} -eq 0 && "$(id -u)" -eq 0 ]]; then
+    # Keep live root-written logs inside root-owned staging directory (never write as root into user-owned dirs)
+    LOG_DIR="${ROOT_DIR}/.run_logs"
+  else
+    LOG_DIR="${ROOT_DIR}/results/phase3_evo_run_${RUN_TS}"
+  fi
 fi
 mkdir -p "${LOG_DIR}"
 if [[ ${DRY_RUN} -eq 0 && "$(id -u)" -eq 0 ]]; then
-  chown "${VERIFY_UID}:${VERIFY_GID}" "${LOG_DIR}"
+  chown 0:0 "${LOG_DIR}"
   chmod 0755 "${LOG_DIR}"
 fi
 
 SUMMARY_LOG="${LOG_DIR}/summary.log"
 : > "${SUMMARY_LOG}"
 exec > >(tee -a "${SUMMARY_LOG}") 2>&1
+
+export_logs_to_user() {
+  if [[ -z "${SAVE_LOGS_TO}" || ${DRY_RUN} -eq 1 || "$(id -u)" -ne 0 ]]; then
+    return 0
+  fi
+  local user_dest="${SAVE_LOGS_TO%/}/phase3_evo_run_${RUN_TS}"
+  # Flush tee output briefly before archiving
+  sleep 0.2
+  if command -v runuser >/dev/null 2>&1; then
+    if tar -C "${LOG_DIR}" -cf - . 2>/dev/null | runuser -u "${VERIFY_USER}" -- sh -c 'mkdir -p "$1" && tar -C "$1" -xf -' _ "${user_dest}" 2>/dev/null; then
+      echo "[run_phase3_evo] Logs exported (as ${VERIFY_USER}) to: ${user_dest}"
+    else
+      echo "[run_phase3_evo][WARN] Failed to export logs to ${user_dest} as ${VERIFY_USER}" >&2
+    fi
+  elif command -v sudo >/dev/null 2>&1; then
+    if tar -C "${LOG_DIR}" -cf - . 2>/dev/null | sudo -u "${VERIFY_USER}" sh -c 'mkdir -p "$1" && tar -C "$1" -xf -' _ "${user_dest}" 2>/dev/null; then
+      echo "[run_phase3_evo] Logs exported (as ${VERIFY_USER}) to: ${user_dest}"
+    else
+      echo "[run_phase3_evo][WARN] Failed to export logs to ${user_dest} as ${VERIFY_USER}" >&2
+    fi
+  fi
+}
 
 STAGE_RECORDS=()
 FINAL_HOST_STATE="UNKNOWN"
@@ -298,12 +379,12 @@ run_verify_stage() {
   local rc=0
   if command -v runuser >/dev/null 2>&1; then
     runuser -u "${VERIFY_USER}" -- env "${verify_env[@]}" \
-      bash "${VERIFY_SCRIPT}" ${VERIFY_COMMON_ARGS[@]+"${VERIFY_COMMON_ARGS[@]}"} --mode "${mode}" --log "${stage_log}"
-    rc=$?
+      bash "${VERIFY_SCRIPT}" ${VERIFY_COMMON_ARGS[@]+"${VERIFY_COMMON_ARGS[@]}"} --mode "${mode}" --log /dev/null 2>&1 | tee "${stage_log}"
+    rc=${PIPESTATUS[0]}
   elif command -v sudo >/dev/null 2>&1; then
     sudo -u "${VERIFY_USER}" env "${verify_env[@]}" \
-      bash "${VERIFY_SCRIPT}" ${VERIFY_COMMON_ARGS[@]+"${VERIFY_COMMON_ARGS[@]}"} --mode "${mode}" --log "${stage_log}"
-    rc=$?
+      bash "${VERIFY_SCRIPT}" ${VERIFY_COMMON_ARGS[@]+"${VERIFY_COMMON_ARGS[@]}"} --mode "${mode}" --log /dev/null 2>&1 | tee "${stage_log}"
+    rc=${PIPESTATUS[0]}
   else
     err "Neither 'runuser' nor 'sudo' is available to drop privileges to '${VERIFY_USER}'."
     rc=127
@@ -382,6 +463,7 @@ handle_failure() {
   esac
 
   print_summary
+  export_logs_to_user
   exit "${failed_rc}"
 }
 
@@ -436,4 +518,5 @@ run_verify_stage "10_verify_final"       "Final full verification (V01-V09)"    
 
 FINAL_HOST_STATE="INSTALLED_AND_VERIFIED (全10段階合格・導入済み)"
 print_summary
+export_logs_to_user
 exit 0

@@ -25,10 +25,12 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 SRC_BIN="${ROOT_DIR}/build/neon-sandbox-launcher"
 SRC_SHA="${ROOT_DIR}/build/neon-sandbox-launcher.sha256"
 SRC_PROFILE="${ROOT_DIR}/apparmor/neon-sandbox-launcher.profile"
+SRC_MANIFEST="${ROOT_DIR}/phase3/MANIFEST.sha256"
 
 DRY_RUN=0
 STAGE_ROOT=""
 ALLOW_NON_RESTRICTED=0
+CHECK_ROOT_PATH_GUARD=0
 
 usage() {
   cat >&2 <<EOF
@@ -51,6 +53,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --allow-non-restricted-host) ALLOW_NON_RESTRICTED=1; shift ;;
+    --check-root-path-guard) CHECK_ROOT_PATH_GUARD=1; shift ;;
     -h|--help) usage ;;
     *) usage ;;
   esac
@@ -78,6 +81,41 @@ HAD_PREV_PROFILE=0
 log()  { echo "[install_evo] $*"; }
 warn() { echo "[install_evo][WARN] $*" >&2; }
 err()  { echo "[install_evo][ERROR] $*" >&2; }
+
+assert_root_protected_path() {
+  local target="$1"
+  local cur="$target"
+  if [[ "${cur}" != /* || ! -e "${cur}" ]]; then
+    err "Protected path invalid or missing: ${cur}"
+    return 1
+  fi
+  while true; do
+    if [[ -L "${cur}" ]]; then
+      err "Refusing symlink in protected path hierarchy: ${cur}"
+      return 1
+    fi
+    local uid mode_oct
+    uid="$(stat -c '%u' "${cur}")"
+    mode_oct="$(stat -c '%a' "${cur}")"
+    if [[ "${uid}" -ne 0 ]]; then
+      err "Unsafe path '${cur}': owned by uid=${uid} (expected root uid=0). Run via verified stage_and_run.sh."
+      return 1
+    fi
+    if (( (8#${mode_oct} & 8#0022) != 0 )); then
+      err "Unsafe path '${cur}': mode=${mode_oct} is group/other writable. Run via verified stage_and_run.sh."
+      return 1
+    fi
+    [[ "${cur}" == "/" ]] && break
+    cur="$(dirname "${cur}")"
+  done
+  return 0
+}
+
+SELF_SCRIPT_PATH="${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
+if [[ ${CHECK_ROOT_PATH_GUARD} -eq 1 ]]; then
+  assert_root_protected_path "${SELF_SCRIPT_PATH}"
+  exit $?
+fi
 
 cleanup_backup() {
   if [[ -n "${BACKUP_DIR}" && -d "${BACKUP_DIR}" ]]; then
@@ -138,10 +176,19 @@ else
   log "Mode          : LIVE HOST INSTALL"
 fi
 
-# 1. Privilege check
+# 1. Privilege & root-protected staging path check (SWARM-ADV-12)
 if [[ ${DRY_RUN} -eq 0 && -z "${STAGE_ROOT}" && "$(id -u)" -ne 0 ]]; then
-  err "This script must be run as root (use: sudo bash phase3/install_evo.sh)."
+  err "This script must be run as root via the verified staging command (see phase3/RUNBOOK_PHASE3.md)."
   exit 1
+fi
+
+if [[ ${DRY_RUN} -eq 0 && -z "${STAGE_ROOT}" && "$(id -u)" -eq 0 ]]; then
+  for p in "${SELF_SCRIPT_PATH}" "${SRC_BIN}" "${SRC_SHA}" "${SRC_PROFILE}" "${SRC_MANIFEST}"; do
+    assert_root_protected_path "${p}"
+  done
+  log "Verifying full package manifest (${SRC_MANIFEST})..."
+  (cd "${ROOT_DIR}" && sha256sum -c phase3/MANIFEST.sha256 >/dev/null)
+  log "Package manifest verification OK"
 fi
 
 # 2. Architecture check
@@ -253,7 +300,11 @@ if [[ ${DRY_RUN} -eq 1 ]]; then
 fi
 
 # 8. Prepare backup if overwriting existing files
-BACKUP_DIR="$(mktemp -d /tmp/neon-sandbox-install-bak-XXXXXX)"
+if [[ -z "${STAGE_ROOT}" && "$(id -u)" -eq 0 ]]; then
+  BACKUP_DIR="$(mktemp -d /run/neon-sandbox-install-bak-XXXXXX)"
+else
+  BACKUP_DIR="$(mktemp -d /tmp/neon-sandbox-install-bak-XXXXXX)"
+fi
 if [[ -f "${TARGET_BIN}" ]]; then
   HAD_PREV_BIN=1
   cp -a "${TARGET_BIN}" "${BACKUP_DIR}/neon-sandbox-launcher"

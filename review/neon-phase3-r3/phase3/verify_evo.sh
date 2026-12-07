@@ -81,9 +81,11 @@ case "${MODE}" in
   *) usage ;;
 esac
 
-mkdir -p "${ROOT_DIR}/results"
 if [[ -z "${LOG_FILE}" ]]; then
+  mkdir -p "${ROOT_DIR}/results"
   LOG_FILE="${ROOT_DIR}/results/phase3_evo_${MODE}_$(date +%Y%m%d_%H%M%S).log"
+elif [[ "${LOG_FILE}" != "/dev/null" ]]; then
+  mkdir -p "$(dirname "${LOG_FILE}")"
 fi
 
 # Tee all stdout/stderr to log file

@@ -49,10 +49,12 @@ for s in \
   "${ROOT_DIR}/phase3/install_evo.sh" \
   "${ROOT_DIR}/phase3/rollback_evo.sh" \
   "${ROOT_DIR}/phase3/verify_evo.sh" \
+  "${ROOT_DIR}/phase3/stage_and_run.sh" \
   "${ROOT_DIR}/phase3/run_phase3_evo.sh" \
   "${ROOT_DIR}/phase3/precheck_k8.sh" \
   "${ROOT_DIR}/scripts/neon-sandbox-run.sh" \
-  "${ROOT_DIR}/tests/test_isolation.sh"; do
+  "${ROOT_DIR}/tests/test_isolation.sh" \
+  "${ROOT_DIR}/tests/test_adv12_tamper.sh"; do
   if ! bash -n "${s}"; then
     fail "P01_syntax_${s##*/}" "bash -n failed for ${s}"
     SYNTAX_OK=0
@@ -123,6 +125,13 @@ if bash "${ROOT_DIR}/phase3/run_phase3_evo.sh" --dry-run --log-dir "${TMP_STAGE}
   pass "P05b_orchestrator_dry_run" "run_phase3_evo.sh --dry-run passed all 10 stages"
 else
   fail "P05b_orchestrator_dry_run" "run_phase3_evo.sh --dry-run failed"
+fi
+
+# P05c: SWARM-ADV-12 tamper & TOCTOU verification suite
+if bash "${ROOT_DIR}/tests/test_adv12_tamper.sh" >/dev/null 2>&1; then
+  pass "P05c_adv12_tamper_suite" "tests/test_adv12_tamper.sh passed all SWARM-ADV-12 tamper/TOCTOU checks"
+else
+  fail "P05c_adv12_tamper_suite" "tests/test_adv12_tamper.sh failed"
 fi
 
 # P06: Local execution of verify_evo.sh (non-EVO mode) against built binary
