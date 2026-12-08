@@ -254,7 +254,11 @@ class RunStateMachine:
             )
             merged_extra_paths: list[Path] = []
             seen_paths: set[Path] = set()
-            for p in list(extra_paths or []) + self._collect_run_review_paths(run_id):
+            for p in (
+                list(extra_paths or [])
+                + self._collect_run_review_paths(run_id)
+                + self._collect_run_patch_paths(run_id)
+            ):
                 resolved_p = Path(p).resolve()
                 if resolved_p not in seen_paths:
                     seen_paths.add(resolved_p)
@@ -1051,6 +1055,31 @@ class RunStateMachine:
                 if resolved not in seen:
                     seen.add(resolved)
                     collected.append(candidate_path)
+        return collected
+
+    def _collect_run_patch_paths(self, run_id: str) -> list[Path]:
+        """Collect existing ledger-relative candidate patch files for a run (SR-21 / SWARM-12)."""
+        ledger_root = self.sync.ledger_repo_dir.resolve()
+        collected: list[Path] = []
+        seen: set[Path] = set()
+        for cand in self.db.list_candidates_for_run(run_id):
+            patch_rel = (cand.patch_path or "").strip()
+            if not patch_rel:
+                continue
+            rel_obj = Path(patch_rel)
+            if rel_obj.is_absolute():
+                continue
+            candidate_path = self.sync.ledger_repo_dir / rel_obj
+            if not candidate_path.is_file():
+                continue
+            resolved = candidate_path.resolve()
+            try:
+                resolved.relative_to(ledger_root)
+            except ValueError:
+                continue
+            if resolved not in seen:
+                seen.add(resolved)
+                collected.append(candidate_path)
         return collected
 
     def _clear_missing_run_token_columns(
