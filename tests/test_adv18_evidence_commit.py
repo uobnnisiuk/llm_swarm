@@ -943,6 +943,59 @@ class TestAdv18EvidenceCommit(unittest.TestCase):
         self.assertIn(patch_rel, _git_ls_files(self.sync.ledger_repo_dir))
         self.sync.verify_integrity_fail_closed()
 
+        prior_cand = self.db.get_candidate(cand_id)
+        self.assertIsNotNone(prior_cand)
+        assert prior_cand is not None
+        self.assertEqual(prior_cand.disposition, CandidateDisposition.SUPERSEDED.value)
+        self.assertEqual(
+            prior_cand.rejection_reason,
+            f"Superseded during crash reconcile from {RunState.GATE1_VERIFYING.value}",
+        )
+
+        # Re-execute the recovered run to completion and verify SELECTED_FINAL invariant (SR-22).
+        def _llm_handler(_req: GenerationRequest) -> GenerationResponse:
+            return GenerationResponse(
+                file_edits={"src/Solver.cs": "FIXED\n"},
+                prompt_tokens=100,
+                completion_tokens=20,
+                gpu_occupancy_sec=0.5,
+            )
+
+        sm = RunStateMachine(
+            db=self.db,
+            sync_backup=self.sync,
+            freeze_cfg=self.freeze_cfg,
+            llm_client=MockLLMClient(_llm_handler),
+            gate1_runner=Gate1Runner(LocalSubprocessBackend(), PROTECTED_FILE),
+            workdirs_root=self.base / "workdirs_t9_rerun",
+            snapshots_dir=self.snaps,
+        )
+        sched = ExperimentScheduler(
+            db=self.db,
+            sync=self.sync,
+            freeze_cfg=self.freeze_cfg,
+            freeze_sha256="c" * 64,
+            state_machine=sm,
+        )
+        completed = sched.run_all_queued()
+        self.assertEqual(len(completed), 1)
+        final_run = completed[0]
+        self.assertEqual(final_run.run_id, run_id)
+        self.assertEqual(final_run.state, RunState.COMPLETED_AGENT_PHASE.value)
+        self.assertEqual(final_run.agent_verdict, AgentVerdict.CLAIMED_VERIFIED.value)
+        self.assertIsNotNone(final_run.selected_candidate_id)
+
+        final_cands = self.db.list_candidates_for_run(run_id)
+        selected_cands = [
+            c for c in final_cands if c.disposition == CandidateDisposition.SELECTED_FINAL.value
+        ]
+        self.assertEqual(len(selected_cands), 1)
+        self.assertEqual(selected_cands[0].candidate_id, final_run.selected_candidate_id)
+        self.assertNotEqual(selected_cands[0].candidate_id, cand_id)
+        prior_after = self.db.get_candidate(cand_id)
+        assert prior_after is not None
+        self.assertEqual(prior_after.disposition, CandidateDisposition.SUPERSEDED.value)
+
 
 if __name__ == "__main__":
     unittest.main()
