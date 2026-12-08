@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import subprocess
 import tempfile
 import unittest
@@ -18,7 +19,7 @@ from orchestrator.config import load_experiment_freeze
 from orchestrator.db import SwarmDB, utc_now_iso
 from orchestrator.evaluator import IndependentEvaluator
 from orchestrator.execution_backend import CommandResult, LocalSubprocessBackend
-from orchestrator.gate1_runner import Gate1Runner
+from orchestrator.gate1_runner import Gate1Result, Gate1Runner
 from orchestrator.idempotency import TransientExternalError, compute_idem_key
 from orchestrator.llm_client import GenerationRequest, GenerationResponse, MockLLMClient
 from orchestrator.models import (
@@ -581,6 +582,138 @@ class TestAdv10Gate2FinalizeAndFnAccounting(unittest.TestCase):
         self.assertEqual(len(final_cands), 1)
         self.assertEqual(final_cands[0].disposition, CandidateDisposition.SELECTED_FINAL.value)
         self.assertEqual(final_cands[0].gate2_decision, Gate2Decision.APPROVED.value)
+
+    def test_g3_and_g4_slot2_timeout_normalize_slot1_and_match_operational_accounting(
+        self,
+    ) -> None:
+        """SWARM-ADV-10 derivative (SR-22): G3 and G4 normalize unselected slot 1 to ABORTED_OPERATIONAL on slot 2 timeout."""
+
+        class _Slot1PassSlot2TimeoutGate1Runner:
+            def __init__(self) -> None:
+                self.protected_paths_file = PROTECTED_FILE
+                self._calls = 0
+
+            def run(
+                self,
+                workdir: Path,
+                profile_path: Path,
+                *,
+                step_timeout_sec: float | None = None,
+                run_deadline_monotonic: float | None = None,
+                base_sha: str | None = None,
+                patch_text: str | None = None,
+            ) -> Gate1Result:
+                self._calls += 1
+                if self._calls == 1:
+                    patch_sha = hashlib.sha256((patch_text or "").encode("utf-8")).hexdigest()
+                    return Gate1Result(
+                        passed=True,
+                        exit_code=0,
+                        duration_sec=0.1,
+                        peak_rss_mib=32.0,
+                        patch_sha256=patch_sha,
+                    )
+                return Gate1Result(
+                    passed=False,
+                    exit_code=124,
+                    duration_sec=0.1,
+                    peak_rss_mib=None,
+                    timed_out=True,
+                    failed_step="Mock build & test",
+                    error_summary="Gate 1 step timed out on slot 2",
+                )
+
+        freeze_sha = "6" * 64
+        sm_g3 = RunStateMachine(
+            db=self.db,
+            sync_backup=self.sync,
+            freeze_cfg=self.freeze_cfg,
+            llm_client=self._default_llm(),
+            gate1_runner=_Slot1PassSlot2TimeoutGate1Runner(),  # type: ignore[arg-type]
+            workdirs_root=self.base / "workdirs_g3_slot2_timeout",
+            snapshots_dir=self.snaps,
+        )
+        sched_g3 = ExperimentScheduler(
+            db=self.db,
+            sync=self.sync,
+            freeze_cfg=self.freeze_cfg,
+            freeze_sha256=freeze_sha,
+            state_machine=sm_g3,
+        )
+        run_g3 = sched_g3.enqueue_matrix(
+            ["EVAL-10"], arms=[Arm.G3_MULTI_NO_CLOUD], run_prefix="adv10deriv"
+        )[0]
+        res_g3 = sm_g3.execute_run(run_g3)
+
+        sm_g4 = RunStateMachine(
+            db=self.db,
+            sync_backup=self.sync,
+            freeze_cfg=self.freeze_cfg,
+            llm_client=self._default_llm(),
+            gate1_runner=_Slot1PassSlot2TimeoutGate1Runner(),  # type: ignore[arg-type]
+            workdirs_root=self.base / "workdirs_g4_slot2_timeout",
+            snapshots_dir=self.snaps,
+            cloud_client=CloudReviewClient(
+                self.db, InMemoryMockTransport(), self.sync.ledger_repo_dir
+            ),
+        )
+        sched_g4 = ExperimentScheduler(
+            db=self.db,
+            sync=self.sync,
+            freeze_cfg=self.freeze_cfg,
+            freeze_sha256=freeze_sha,
+            state_machine=sm_g4,
+        )
+        run_g4 = sched_g4.enqueue_matrix(
+            ["EVAL-10"], arms=[Arm.G4_MULTI_WITH_CLOUD], run_prefix="adv10deriv"
+        )[0]
+        res_g4 = sm_g4.execute_run(run_g4)
+
+        self.assertEqual(res_g3.state, RunState.COMPLETED_AGENT_PHASE.value)
+        self.assertEqual(res_g4.state, RunState.COMPLETED_AGENT_PHASE.value)
+        self.assertEqual(res_g3.agent_verdict, AgentVerdict.TIMEOUT.value)
+        self.assertEqual(res_g4.agent_verdict, AgentVerdict.TIMEOUT.value)
+        self.assertIsNone(res_g3.selected_candidate_id)
+        self.assertIsNone(res_g4.selected_candidate_id)
+
+        g3_cands = self.db.list_candidates_for_run(run_g3)
+        g4_cands = self.db.list_candidates_for_run(run_g4)
+        self.assertEqual(len(g3_cands), 1)
+        self.assertEqual(len(g4_cands), 1)
+        self.assertEqual(
+            g3_cands[0].disposition, CandidateDisposition.ABORTED_OPERATIONAL.value
+        )
+        self.assertEqual(
+            g4_cands[0].disposition, CandidateDisposition.ABORTED_OPERATIONAL.value
+        )
+        self.assertEqual(g3_cands[0].gate2_decision, Gate2Decision.NOT_APPLICABLE.value)
+        self.assertEqual(g4_cands[0].gate2_decision, Gate2Decision.ERROR.value)
+
+        evaluator = IndependentEvaluator(
+            db=self.db,
+            sync_backup=self.sync,
+            backend=LocalSubprocessBackend(),
+            snapshots_dir=self.snaps,
+        )
+        self.assertEqual(evaluator.evaluate_run(run_g3), [])
+        self.assertEqual(evaluator.evaluate_run(run_g4), [])
+        self.assertIsNone(self.db.get_independent_evaluation(g3_cands[0].candidate_id))
+        self.assertIsNone(self.db.get_independent_evaluation(g4_cands[0].candidate_id))
+
+        report = compute_split_report(self.db, "evaluation", freeze_sha256=freeze_sha)
+        g3_rep = report["arms"][Arm.G3_MULTI_NO_CLOUD.value]
+        g4_rep = report["arms"][Arm.G4_MULTI_WITH_CLOUD.value]
+
+        for key in (
+            "operational_failure_aborted_candidate_count",
+            "operational_failure_evaluated_pass_candidate_count",
+            "operational_failure_lost_solution_run_count",
+        ):
+            self.assertEqual(g3_rep[key], g4_rep[key])
+
+        self.assertEqual(g3_rep["operational_failure_aborted_candidate_count"], 1)
+        self.assertEqual(g3_rep["operational_failure_evaluated_pass_candidate_count"], 0)
+        self.assertEqual(g3_rep["operational_failure_lost_solution_run_count"], 0)
 
 
 if __name__ == "__main__":
