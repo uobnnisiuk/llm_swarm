@@ -366,13 +366,48 @@ class LedgerSyncBackup:
                     )
         return entries
 
+    def _collect_existing_candidate_patch_files(
+        self,
+    ) -> list[tuple[str, str, str, str, Path]]:
+        """Collect existing ledger-relative candidate patch files without failing on missing refs (SR-21 / SWARM-12)."""
+        ledger_root = self.ledger_repo_dir.resolve()
+        entries: list[tuple[str, str, str, str, Path]] = []
+        for run in self.db.list_runs():
+            for cand in self.db.list_candidates_for_run(run.run_id):
+                rel_str = (cand.patch_path or "").strip()
+                if not rel_str:
+                    continue
+                rel_obj = Path(rel_str)
+                if rel_obj.is_absolute():
+                    continue
+                target = self.ledger_repo_dir / rel_obj
+                if not target.is_file():
+                    continue
+                try:
+                    normalized_rel = target.resolve().relative_to(ledger_root).as_posix()
+                except ValueError:
+                    continue
+                entries.append(
+                    (
+                        run.run_id,
+                        cand.candidate_id,
+                        "candidates.patch_path",
+                        normalized_rel,
+                        target,
+                    )
+                )
+        return entries
+
     def _sweep_and_verify_tracked_evidence_files(self) -> None:
         """Sweep untracked DB-referenced evidence files into a dedicated commit and verify tracking."""
         if not (self.ledger_repo_dir / ".git").exists():
             raise LedgerIntegrityError(
                 f"FAIL-CLOSED: Git ledger_repo does not exist at {self.ledger_repo_dir}"
             )
-        evidence_entries = self._collect_existing_evidence_files()
+        evidence_entries = (
+            self._collect_existing_evidence_files()
+            + self._collect_existing_candidate_patch_files()
+        )
         if not evidence_entries:
             return
         tracked_files = self._list_tracked_files()
