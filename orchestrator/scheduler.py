@@ -295,12 +295,18 @@ def reconcile_on_startup(
             continue
 
         # Only runs that have NOT started any external operations are reset to QUEUED.
-        for cand in pending_gate2_cands:
-            db.update_candidate_disposition(
-                cand.candidate_id,
-                disposition=CandidateDisposition.SUPERSEDED.value,
-                rejection_reason=f"Superseded during crash reconcile from {prev_state}",
-            )
+        # SWARM-ADV-10 derivative (SR-22): supersede both PENDING_GATE2 and provisional
+        # SELECTED_FINAL candidates from the interrupted attempt before re-queuing.
+        for cand in cands:
+            if cand.disposition in (
+                CandidateDisposition.PENDING_GATE2.value,
+                CandidateDisposition.SELECTED_FINAL.value,
+            ):
+                db.update_candidate_disposition(
+                    cand.candidate_id,
+                    disposition=CandidateDisposition.SUPERSEDED.value,
+                    rejection_reason=f"Superseded during crash reconcile from {prev_state}",
+                )
 
         sync.commit_state_transition(
             run.run_id,
