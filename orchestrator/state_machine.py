@@ -292,10 +292,13 @@ class RunStateMachine:
             finished_at = utc_now_iso()
             wall_sec = _elapsed_wall()
             local_pt, local_ct, cloud_pt, cloud_ct = _effective_token_metrics()
-            # SWARM-ADV-10 (SR-03 / SR-19): Transition any remaining PENDING_GATE2
-            # candidates to ABORTED_OPERATIONAL strictly at the COMPLETED_AGENT_PHASE
-            # completion boundary so resumable mid-run states keep PENDING_GATE2 intact.
+            # SWARM-ADV-10 (SR-03 / SR-19 / SR-22): Transition any remaining PENDING_GATE2
+            # or unselected SELECTED_FINAL candidates to ABORTED_OPERATIONAL strictly at the
+            # COMPLETED_AGENT_PHASE completion boundary so resumable mid-run states stay intact.
             aborted_candidate_ids: list[str] = []
+            selected_cand_id = (
+                selected_candidate.candidate_id if selected_candidate is not None else None
+            )
             aborted_reason = (
                 f"Run finalized with {verdict.value}: {reason}"
                 if reason
@@ -311,6 +314,20 @@ class RunStateMachine:
                     self.db.update_candidate_disposition(
                         cand.candidate_id,
                         gate2_decision=new_g2_decision,
+                        disposition=CandidateDisposition.ABORTED_OPERATIONAL.value,
+                        rejection_reason=(
+                            cand.rejection_reason
+                            if cand.rejection_reason
+                            else aborted_reason
+                        ),
+                    )
+                    aborted_candidate_ids.append(cand.candidate_id)
+                elif (
+                    cand.disposition == CandidateDisposition.SELECTED_FINAL.value
+                    and cand.candidate_id != selected_cand_id
+                ):
+                    self.db.update_candidate_disposition(
+                        cand.candidate_id,
                         disposition=CandidateDisposition.ABORTED_OPERATIONAL.value,
                         rejection_reason=(
                             cand.rejection_reason
