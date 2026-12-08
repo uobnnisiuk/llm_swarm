@@ -222,3 +222,21 @@
   * Gate 1 スロットループ後の終了・遷移経路：全スロット失敗時の `EXHAUSTED`（同一エラーハッシュ連続・最大リトライ到達）の `_finalize`、`REFINING` 遷移、非クラウド（G1／G3）の `CLAIMED_VERIFIED` の `_finalize`、クラウド（G2／G4）の `cloud_client is None` 時の `_finalize`、`GATE2_REVIEWING` 遷移、Gate 2 判定後の `_finalize`／`REFINING` 遷移、および再開経路（`resume_gate2_cand`）の全 `_finalize`／`_transition`、外側 `except`（`WallClockTimeoutError`・`LocalLLMResourceError`・`FatalExternalError`／`TransientExternalError`）はいずれも `_transition` を経由するため R1 で被覆される。
   * `db.insert_candidate(...)` 直後からコミット前までの SIGKILL クラッシュ窓：`reconcile_on_startup` が呼ぶ `sync.commit_state_transition` → `sync.sync_backups` および `backup` CLI の `_sweep_and_verify_tracked_evidence_files`（R2）で被覆される。新たな漏れは検出されなかった。
 * **留意点**：本修正はスキーマ変更・verdict・メトリクス・集計数値・専用スイープコミットメッセージ・`verify_integrity_fail_closed` の意味論を一切変更しない。実在しない `patch_path` は `_collect_run_patch_paths` および `_collect_existing_candidate_patch_files` の双方で黙って除外され、`verify_integrity_fail_closed` や `reconcile_on_startup` を Fail-Closed させない。
+
+### SR-22: 非クラウド群（G1／G3）の暫定 `SELECTED_FINAL` 候補の完了時・`QUEUED` 戻し時正規化（SWARM-ADV-10 派生）
+* **該当箇所**：`orchestrator/state_machine.py`（`_finalize`）、`orchestrator/scheduler.py`（`reconcile_on_startup` の `QUEUED` 戻し経路）、SR-03、SR-19
+* **理由**：
+  1. `orchestrator/state_machine.py` の Gate 1 通過候補挿入時（`insert_candidate`）では、非クラウド群（G1／G3）の通過候補が選択確定前の暫定値として `SELECTED_FINAL` で記録される。
+  2. 経路 (a) 早期終了：G3 等の Gate 1 スロットループで slot 1 の候補を挿入した後に slot 2 で OOM／時間切れによる早期 `return _finalize(...)` や `_check_timeout()` 例外が発生して選択に至らないままランが終わる場合、従来の `_finalize` の SR-19 正規化は `PENDING_GATE2` のみを対象としていたため、選ばれていない slot 1 候補が `SELECTED_FINAL` のまま残っていた。その結果、クラウド群（G4）では `ABORTED_OPERATIONAL` に正規化され独立評価の対象外となる同一事象でも、非クラウド群（G3）では `EVALUABLE_DISPOSITIONS` に含まれる `SELECTED_FINAL` のまま独立評価され、`operational_failure_*` の別枠集計が群間で食い違っていた。
+  3. 経路 (b) クラッシュ後の `QUEUED` 戻し：候補挿入から `_finalize` までの間にクラッシュし、`reconcile_on_startup` が外部操作未開始のランを `QUEUED` へ戻す場合、従来の `QUEUED` 戻し経路が `SUPERSEDED` へ遷移させていたのは `PENDING_GATE2` のみであり、前試行の `SELECTED_FINAL` が残存していた。その結果、再実行で新たに選ばれた候補とあわせて完了時点で `SELECTED_FINAL` が 2 件残り、前試行候補が評価・盲検採点の対象にも混入していた。
+* **規則**：Gate 1 通過候補の挿入時 disposition は群により暫定値が異なる（クラウド群 `PENDING_GATE2`／非クラウド群 `SELECTED_FINAL`）が、完了時点（`_finalize`）では選ばれていない候補は群によらず `ABORTED_OPERATIONAL` へ、クラッシュ後の `QUEUED` 戻しでは群によらず `SUPERSEDED` へ正規化される。`SELECTED_FINAL` はラン当たり `runs.selected_candidate_id` の 1 件だけである。
+* **修正内容**：
+  1. **完了境界（`_finalize`）での未選択 `SELECTED_FINAL` 正規化（R1）**：`orchestrator/state_machine.py` の `_finalize` における既存の SR-19 正規化（残存 `PENDING_GATE2` → `ABORTED_OPERATIONAL`）を拡張し、同じ完了境界で `disposition == SELECTED_FINAL` かつ `candidate_id != selected_candidate_id`（`selected_candidate` が `None` の場合は全件）の候補も `ABORTED_OPERATIONAL` へ遷移させ、`aborted_candidate_ids` に記録する。`rejection_reason` は既存値があれば保持し無ければ既存の `aborted_reason` を設定し、`gate2_decision` は変更しない（非クラウド群は `NOT_APPLICABLE` を維持）。遷移は `_finalize` の全終了経路（早期 return、外側 `except` の `TIMEOUT`／`RESOURCE_ABORTED`／`BLOCKED_EXTERNAL`、通常完了、`EXHAUSTED` 等）に適用し、`_finalize` を通らない再開可能な中間状態では変更しない。
+  2. **`QUEUED` 戻し経路での前試行 `SELECTED_FINAL` の `SUPERSEDED` 化（R2）**：`orchestrator/scheduler.py` の `reconcile_on_startup` における外部操作未開始ランの `QUEUED` 戻し分岐で、既存の `PENDING_GATE2` → `SUPERSEDED` と同じタイミング・理由文（`Superseded during crash reconcile from {prev_state}`）で当該ランの `SELECTED_FINAL` 候補も `SUPERSEDED` へ遷移させる。`GATE2_REVIEWING` 再接続経路および `REFINING` 再開経路は変更しない。
+* **同種箇所の走査結果（一般化走査：disposition の暫定値が異常終了・中断・再開境界で残る同種箇所）**：
+  * 本番コードの `insert_candidate` は `orchestrator/state_machine.py` の 2 か所のみ。通過候補の暫定値は群依存（`PENDING_GATE2`／`SELECTED_FINAL`）、失敗候補は `REJECTED_BY_GATE1` で最初から最終値であり非該当。
+  * 暫定値は上記 2 値のみであり、`PENDING_GATE2` は既存で被覆済み（`_finalize` → `ABORTED_OPERATIONAL`、`QUEUED` 戻し → `SUPERSEDED`、再接続時の旧候補 → `SUPERSEDED`）。残存漏れは `SELECTED_FINAL` の経路 (a)・(b) のみであり、R1・R2 で被覆した。
+  * `SELECTED_FINAL` への他の遷移はすべて選択確定時点のもの（Gate 2 `APPROVED` の通常経路・再開経路、非クラウド群の選択確定経路）であり、いずれも直後に `selected_candidate` 付きで `_finalize` へ進むため R1 の正規化対象外となることを確認した。
+  * Gate 2 待ち中の候補は `gate2_decision` のみが更新され disposition は `PENDING_GATE2` のまま（`cloud_review_client.py` の `STALE_HASH` 等）であり、新たな暫定 disposition は生じない。
+  * 評価側（`orchestrator/evaluator.py` の `EVALUABLE_DISPOSITIONS` と盲検シート出力）および集計側（`scripts/report_generator.py`）は正規化後の disposition を読む下流であり、本修正では変更しない（R1／R2 による入力側の正規化のみで G3／G4 が一致する）。
+* **留意点**：スキーマ変更・新規 disposition 値・新規評価規則・verdict 決定規則の変更・挿入時 disposition の付け方の変更は一切行っていない。
