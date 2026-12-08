@@ -23,7 +23,7 @@ from orchestrator.config import build_freeze_manifest, load_experiment_freeze
 from orchestrator.db import SwarmDB, utc_now_iso
 from orchestrator.evaluator import IndependentEvaluator
 from orchestrator.execution_backend import LocalSubprocessBackend
-from orchestrator.gate1_runner import Gate1Runner
+from orchestrator.gate1_runner import Gate1Result, Gate1Runner
 from orchestrator.idempotency import compute_idem_key
 from orchestrator.llm_client import GenerationRequest, GenerationResponse, MockLLMClient
 from orchestrator.main import cli_main
@@ -782,6 +782,166 @@ class TestAdv18EvidenceCommit(unittest.TestCase):
             reconcile_on_startup(restored_db, restored_sync)
         finally:
             restored_db.close()
+
+    def _run_g3_with_slot2_abort(
+        self, *, slot2_result: Gate1Result, run_prefix: str
+    ) -> RunRecord:
+        class _StubMultiSlotGate1Runner:
+            def __init__(self, second_result: Gate1Result) -> None:
+                self.protected_paths_file = PROTECTED_FILE
+                self._second_result = second_result
+                self._calls = 0
+
+            def run(
+                self,
+                workdir: Path,
+                profile_path: Path,
+                *,
+                step_timeout_sec: float | None = None,
+                run_deadline_monotonic: float | None = None,
+                base_sha: str | None = None,
+                patch_text: str | None = None,
+            ) -> Gate1Result:
+                self._calls += 1
+                if self._calls == 1:
+                    patch_sha = hashlib.sha256((patch_text or "").encode("utf-8")).hexdigest()
+                    return Gate1Result(
+                        passed=True,
+                        exit_code=0,
+                        duration_sec=0.1,
+                        peak_rss_mib=32.0,
+                        patch_sha256=patch_sha,
+                    )
+                return self._second_result
+
+        def _llm_handler(req: GenerationRequest) -> GenerationResponse:
+            return GenerationResponse(
+                file_edits={"src/Solver.cs": f"FIXED_{req.worker_slot}\n"},
+                prompt_tokens=100,
+                completion_tokens=50,
+                gpu_occupancy_sec=0.5,
+            )
+
+        sm = RunStateMachine(
+            db=self.db,
+            sync_backup=self.sync,
+            freeze_cfg=self.freeze_cfg,
+            llm_client=MockLLMClient(_llm_handler),
+            gate1_runner=_StubMultiSlotGate1Runner(slot2_result),  # type: ignore[arg-type]
+            workdirs_root=self.base / f"workdirs_{run_prefix}",
+            snapshots_dir=self.snaps,
+        )
+        sched = ExperimentScheduler(
+            db=self.db,
+            sync=self.sync,
+            freeze_cfg=self.freeze_cfg,
+            freeze_sha256="a" * 64,
+            state_machine=sm,
+        )
+        sched.enqueue_matrix(["CAL-01"], arms=[Arm.G3_MULTI_NO_CLOUD], run_prefix=run_prefix)
+        completed = sched.run_all_queued()
+        self.assertEqual(len(completed), 1)
+        return completed[0]
+
+    def test_t7_g3_early_return_oom_tracks_slot1_patch(self) -> None:
+        slot2_oom = Gate1Result(
+            passed=False,
+            exit_code=137,
+            duration_sec=0.1,
+            peak_rss_mib=None,
+            oom_killed=True,
+            failed_step="Mock build & test",
+            error_summary="OOMKilled (exit 137)",
+        )
+        run = self._run_g3_with_slot2_abort(slot2_result=slot2_oom, run_prefix="t7")
+        self.assertEqual(run.state, RunState.COMPLETED_AGENT_PHASE.value)
+        self.assertEqual(run.agent_verdict, AgentVerdict.RESOURCE_ABORTED.value)
+
+        cands = self.db.list_candidates_for_run(run.run_id)
+        self.assertEqual(len(cands), 1)
+        slot1_cand = cands[0]
+        self.assertEqual(slot1_cand.worker_slot, "qwen4-slot-1")
+        self.assertTrue((self.sync.ledger_repo_dir / slot1_cand.patch_path).is_file())
+        self.assertIn(slot1_cand.patch_path, _git_ls_files(self.sync.ledger_repo_dir))
+
+    def test_t8_g3_early_return_timeout_tracks_slot1_patch(self) -> None:
+        slot2_timeout = Gate1Result(
+            passed=False,
+            exit_code=124,
+            duration_sec=0.1,
+            peak_rss_mib=None,
+            timed_out=True,
+            failed_step="Mock build & test",
+            error_summary="Gate 1 step timed out",
+        )
+        run = self._run_g3_with_slot2_abort(slot2_result=slot2_timeout, run_prefix="t8")
+        self.assertEqual(run.state, RunState.COMPLETED_AGENT_PHASE.value)
+        self.assertEqual(run.agent_verdict, AgentVerdict.TIMEOUT.value)
+
+        cands = self.db.list_candidates_for_run(run.run_id)
+        self.assertEqual(len(cands), 1)
+        slot1_cand = cands[0]
+        self.assertEqual(slot1_cand.worker_slot, "qwen4-slot-1")
+        self.assertTrue((self.sync.ledger_repo_dir / slot1_cand.patch_path).is_file())
+        self.assertIn(slot1_cand.patch_path, _git_ls_files(self.sync.ledger_repo_dir))
+
+    def test_t9_crash_window_reconcile_tracks_untracked_patch(self) -> None:
+        run_id = "run-t9"
+        cand_id = "cand-t9-1"
+        self.db.create_run(
+            RunRecord(
+                run_id=run_id,
+                experiment_freeze_sha256="c" * 64,
+                task_id="CAL-01",
+                arm=Arm.G3_MULTI_NO_CLOUD.value,
+                state=RunState.GATE1_VERIFYING.value,
+            )
+        )
+        self.sync.commit_state_transition(
+            run_id,
+            new_state=RunState.GATE1_VERIFYING.value,
+            audit_event={"event": "enter_gate1", "run_id": run_id},
+        )
+
+        # Simulate SIGKILL window: candidate row inserted and patch file written, but not git-tracked.
+        patch_text = _make_patch(self.src_repo, "FIXED\n")
+        patch_rel = f"patches/{cand_id}.patch"
+        patch_abs = self.sync.ledger_repo_dir / patch_rel
+        patch_abs.parent.mkdir(parents=True, exist_ok=True)
+        patch_abs.write_text(patch_text, encoding="utf-8")
+        patch_sha = hashlib.sha256(patch_text.encode("utf-8")).hexdigest()
+
+        self.db.insert_candidate(
+            CandidateRecord(
+                candidate_id=cand_id,
+                run_id=run_id,
+                iteration_no=1,
+                worker_slot="qwen4-slot-1",
+                patch_path=patch_rel,
+                patch_sha256=patch_sha,
+                gate1_passed=1,
+                gate1_duration_sec=0.5,
+                gate1_peak_rss_mib=32.0,
+                gate2_decision=Gate2Decision.NOT_APPLICABLE.value,
+                disposition=CandidateDisposition.SELECTED_FINAL.value,
+                rejection_reason=None,
+                created_at=utc_now_iso(),
+            )
+        )
+
+        self.assertTrue(patch_abs.is_file())
+        self.assertNotIn(patch_rel, _git_ls_files(self.sync.ledger_repo_dir))
+        # Untracked-but-present patch must not cause verify_integrity_fail_closed to fail.
+        self.sync.verify_integrity_fail_closed()
+
+        reconcile_on_startup(self.db, self.sync)
+
+        recovered = self.db.get_run(run_id)
+        self.assertIsNotNone(recovered)
+        assert recovered is not None
+        self.assertEqual(recovered.state, RunState.QUEUED.value)
+        self.assertIn(patch_rel, _git_ls_files(self.sync.ledger_repo_dir))
+        self.sync.verify_integrity_fail_closed()
 
 
 if __name__ == "__main__":
