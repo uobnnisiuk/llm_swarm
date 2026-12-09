@@ -240,3 +240,24 @@
   * Gate 2 待ち中の候補は `gate2_decision` のみが更新され disposition は `PENDING_GATE2` のまま（`cloud_review_client.py` の `STALE_HASH` 等）であり、新たな暫定 disposition は生じない。
   * 評価側（`orchestrator/evaluator.py` の `EVALUABLE_DISPOSITIONS` と盲検シート出力）および集計側（`scripts/report_generator.py`）は正規化後の disposition を読む下流であり、本修正では変更しない（R1／R2 による入力側の正規化のみで G3／G4 が一致する）。
 * **留意点**：スキーマ変更・新規 disposition 値・新規評価規則・verdict 決定規則の変更・挿入時 disposition の付け方の変更は一切行っていない。
+
+### SR-23: ラン単位の失われた解率（`lost_solution_run_rate`）からの運用失敗ラン除外と補助指標併記（SWARM-ADV-10 本体・案(a)）
+* **該当箇所**：`scripts/report_generator.py`（`compute_split_report`・`METRIC_DEFINITIONS`・`render_markdown_report`）、`tests/test_adv10_gate2_finalize_and_fn_accounting.py`、SR-19、SR-22
+* **理由**：
+  1. 従来の `compute_split_report` は、ラン単位の主指標である失われた解率（`lost_solution_run_rate`／別名 `fnr_run`）について、運用失敗ラン（`EXHAUSTED`・`TIMEOUT`・`RESOURCE_ABORTED`・`BLOCKED_EXTERNAL`）でも品質棄却候補（`REJECTED_BY_GATE2`・`DISCARDED_BY_SELECTOR`）の独立 PASS を分子（`lost_solution_run_count`）に加算し、分母も全完了ラン（`total_runs`）としていた。
+  2. その結果、同一の運用失敗（クラウド審査時間切れによる `BLOCKED_EXTERNAL` 等）であっても、単一候補群（G2：`ABORTED_OPERATIONAL` のみ）ではラン単位主指標が `0/1 = 0.0`、複数候補群（G4：`ABORTED_OPERATIONAL`＋セレクタ落ち `DISCARDED_BY_SELECTOR`）では `1/1 = 1.0` と食い違い、運用失敗の影響が群間の品質指標に非対称に混入していた。
+  3. 運用失敗ランをラン単位主指標の分子・分母の双方から除外する案(a)を採用しつつ、候補単位 FN（CG-06）は不変に保ち、条件付き主指標の解釈上の歪みを防ぐため補助指標（旧規則による全完了ランベースの感度指標を含む）を別枠で併記する。
+* **規則**：
+  1. **主指標（条件付き）**：ラン単位の失われた解率（`lost_solution_run_rate`／別名 `fnr_run`）は、全群で運用失敗ラン（`AgentVerdict.is_operational_failure` すなわち `OPERATIONAL_FAILURE_VERDICTS`：`EXHAUSTED`・`TIMEOUT`・`RESOURCE_ABORTED`・`BLOCKED_EXTERNAL`）を分子・分母の双方から除外する。分子 `lost_solution_run_count`（別名 `fn_run_count`）は運用失敗でない完了ランのうち「独立 PASS の品質棄却候補（`FN_ELIGIBLE_DISPOSITIONS`）があり、最終選択候補が独立 PASS でない」ランのみを数え、分母は `lost_solution_run_denominator = 完了ラン数 − 運用失敗ラン数` とする。分母 0 のときは `None`（Markdown では `N/A`）とし、`0.0` と混同しない。
+  2. **候補単位 FN の不変性（CG-06）**：`fn_candidate_count`／`excessive_rejection_rate_candidate` 等の候補単位集計は従来どおりラン verdict によらず品質棄却 disposition（`REJECTED_BY_GATE2`・`DISCARDED_BY_SELECTOR`）を対象とし、`ABORTED_OPERATIONAL` は除外する（SR-19・CG-06 不変）。
+  3. **補助指標の併記と旧ベース感度**：arm ごとに `auxiliary_metrics` を追加し、運用失敗ラン数・理由別内訳・Gate 1 通過候補数・評価済み／未評価候補数・既知 PASS 候補数・予定／完了ベースの独立 PASS 率および運用失敗率、ならびに旧規則（全完了ランを分母とし運用失敗ランも分子に含める）による感度指標（`lost_solution_run_count_all_completed`・`lost_solution_run_rate_all_completed`）を主指標と区別して併記する。
+  4. **解釈上の制約**：`lost_solution_run_rate` は運用失敗ランを除いた残りでの条件付き指標であり、条件付き主指標だけで群間の優劣を主張せず、必ず補助指標と併せて解釈する旨を `METRIC_DEFINITIONS` および Markdown レポートに明記する。
+* **修正内容**：
+  1. **`compute_split_report` の主指標・補助指標計算**：`scripts/report_generator.py` で `lost_solution_run_count`（`fn_run_count`）を `not is_op_failure_run` のランのみに限定し、`lost_solution_run_denominator = total_runs - op_failure_run_count` を新設、`lost_solution_run_rate`（`fnr_run`）は `lost_solution_run_denominator > 0` のときのみ算出し 0 のときは `None` とした。あわせて arm ごとに 12 項目を含む `auxiliary_metrics` dict（`operational_failure_run_count`, `operational_failure_breakdown`, `gate1_passed_candidate_count`, `evaluated_candidate_count`, `unevaluated_candidate_count`, `known_pass_candidate_count`, `independent_pass_rate_planned`, `independent_pass_rate_completed`, `operational_failure_rate_planned`, `operational_failure_rate_completed`, `lost_solution_run_count_all_completed`, `lost_solution_run_rate_all_completed`）を追加した。候補単位 FN および既存の `operational_failure_*` フィールドは変更していない。
+  2. **`METRIC_DEFINITIONS` と Markdown レポート**：`METRIC_DEFINITIONS["lost_solution_run_rate"]` を案(a)の定義および条件付き主指標だけで群間の優劣を主張しない旨に更新し、`auxiliary_metrics`・`lost_solution_run_rate_all_completed` の定義を追加した。`render_markdown_report` では主指標テーブルの分母表示を `lost_solution_run_denominator` に変更し、補助指標節（`## Auxiliary Metrics`）を新設して旧ベース感度指標を主指標と区別して併記した。
+* **同種箇所の走査結果（一般化走査：ラン単位の集計で運用失敗ランを分母・分子に含める同種箇所）**：
+  * リポジトリ全体を `lost_solution`／`total_runs`／完了ラン分母で走査した結果、ラン単位の失われた解率を計算する箇所は `scripts/report_generator.py` の `compute_split_report` のみであり、他の集計・レポート経路に同種の計算は無い。
+  * `orchestrator/main.py` の `completed_runs` はラン ID の一覧であり率の計算ではなく非該当。
+  * `orchestrator/config.py` の `lost_solution_rule` は分子の条件を表す文字列で、分母・運用失敗の扱いを含まないため変更しない（分子の条件自体は案(a) でも不変）。
+  * 同一関数内の他の率（`independent_pass_rate_completed`、`weighted_value_coverage` 等）は「全完了ランに対する率」として定義された別指標であり、案(a) の対象は主たる品質指標である失われた解率のみ。これらは補助指標側で併記する形に整理し、定義は変えない。
+* **留意点**：スキーマ変更・新規 disposition 値・新規 verdict 値の追加は行っていない。`orchestrator/evaluator.py` および `tests/test_cg06_reporting_and_freeze.py` は一切変更していない。
