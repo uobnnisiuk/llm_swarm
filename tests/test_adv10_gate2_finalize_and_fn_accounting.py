@@ -28,6 +28,8 @@ from orchestrator.models import (
     CandidateDisposition,
     CandidateRecord,
     Gate2Decision,
+    IndependentEvaluationRecord,
+    RunRecord,
     RunState,
     TaskRecord,
 )
@@ -480,11 +482,13 @@ class TestAdv10Gate2FinalizeAndFnAccounting(unittest.TestCase):
         g2_rep = report["arms"][Arm.G2_SINGLE_WITH_CLOUD.value]
         g4_rep = report["arms"][Arm.G4_MULTI_WITH_CLOUD.value]
 
-        # Unified disposition-based rule (SR-19):
+        # Unified disposition-based rule (SR-19) + run-level Option (a) (SR-23):
         # - ABORTED_OPERATIONAL is excluded from quality FN in both G2 and G4.
-        # - Quality dispositions (DISCARDED_BY_SELECTOR, REJECTED_BY_GATE2) remain counted in
-        #   quality FN regardless of run verdict (CG-06 invariant).
-        # G2 has only 1 ABORTED_OPERATIONAL candidate -> quality FN = 0.
+        # - Candidate-level quality dispositions (DISCARDED_BY_SELECTOR, REJECTED_BY_GATE2)
+        #   remain counted in quality FN regardless of run verdict (CG-06 invariant).
+        # - Run-level primary lost_solution_run_rate excludes operational-failure runs from both
+        #   numerator and denominator (denominator 0 -> None).
+        # G2 has only 1 ABORTED_OPERATIONAL candidate -> quality FN = 0; run-level primary = 0/0 (None).
         self.assertEqual(g2_rep["operational_failure_count"], 1)
         self.assertEqual(g2_rep["rejected_gate1_passed_candidates"], 0)
         self.assertEqual(g2_rep["evaluated_eligible_rejected_count"], 0)
@@ -493,20 +497,26 @@ class TestAdv10Gate2FinalizeAndFnAccounting(unittest.TestCase):
         self.assertIsNone(g2_rep["excessive_rejection_rate_candidate"])
         self.assertEqual(g2_rep["lost_solution_run_count"], 0)
         self.assertEqual(g2_rep["fn_run_count"], 0)
-        self.assertEqual(g2_rep["lost_solution_run_rate"], 0.0)
+        self.assertEqual(g2_rep["lost_solution_run_denominator"], 0)
+        self.assertIsNone(g2_rep["lost_solution_run_rate"])
+        self.assertIsNone(g2_rep["fnr_run"])
         self.assertEqual(g2_rep["operational_failure_aborted_candidate_count"], 1)
 
         # G4 has 1 ABORTED_OPERATIONAL (excluded from quality FN) + 1 DISCARDED_BY_SELECTOR
-        # (counted in quality FN as PASS) -> rejected_gate1_passed_candidates == 1 (NOT 2).
+        # (counted in candidate-level quality FN as PASS) -> rejected_gate1_passed_candidates == 1.
+        # Under SR-23 Option (a), the operational-failure run is excluded from run-level primary
+        # numerator and denominator -> 0/0 (None), matching G2.
         self.assertEqual(g4_rep["operational_failure_count"], 1)
         self.assertEqual(g4_rep["rejected_gate1_passed_candidates"], 1)
         self.assertEqual(g4_rep["evaluated_eligible_rejected_count"], 1)
         self.assertEqual(g4_rep["fn_candidate_count"], 1)
         self.assertEqual(g4_rep["excessive_rejection_candidate_count"], 1)
         self.assertEqual(g4_rep["excessive_rejection_rate_candidate"], 1.0)
-        self.assertEqual(g4_rep["lost_solution_run_count"], 1)
-        self.assertEqual(g4_rep["fn_run_count"], 1)
-        self.assertEqual(g4_rep["lost_solution_run_rate"], 1.0)
+        self.assertEqual(g4_rep["lost_solution_run_count"], 0)
+        self.assertEqual(g4_rep["fn_run_count"], 0)
+        self.assertEqual(g4_rep["lost_solution_run_denominator"], 0)
+        self.assertIsNone(g4_rep["lost_solution_run_rate"])
+        self.assertIsNone(g4_rep["fnr_run"])
         self.assertEqual(g4_rep["operational_failure_aborted_candidate_count"], 1)
 
         # Additive independent operational-failure accounting does not alter quality FN counts.
@@ -714,6 +724,301 @@ class TestAdv10Gate2FinalizeAndFnAccounting(unittest.TestCase):
         self.assertEqual(g3_rep["operational_failure_aborted_candidate_count"], 1)
         self.assertEqual(g3_rep["operational_failure_evaluated_pass_candidate_count"], 0)
         self.assertEqual(g3_rep["operational_failure_lost_solution_run_count"], 0)
+
+    def test_run_level_option_a_auxiliary_metrics_and_markdown_on_g2_g4_counterexample(
+        self,
+    ) -> None:
+        """SR-23 Option (a): auxiliary_metrics (including legacy all-completed sensitivity) and Markdown rendering."""
+        transport = InMemoryMockTransport()
+        cloud_client = CloudReviewClient(self.db, transport, self.sync.ledger_repo_dir)
+        sm = RunStateMachine(
+            db=self.db,
+            sync_backup=self.sync,
+            freeze_cfg=self.freeze_cfg,
+            llm_client=self._default_llm(),
+            gate1_runner=Gate1Runner(LocalSubprocessBackend(), PROTECTED_FILE),
+            workdirs_root=self.base / "workdirs_aux",
+            snapshots_dir=self.snaps,
+            cloud_client=cloud_client,
+            hooks=RunExecutionHooks(on_review_requested=lambda *_args: []),
+        )
+        freeze_sha = "7" * 64
+        sched = ExperimentScheduler(
+            db=self.db,
+            sync=self.sync,
+            freeze_cfg=self.freeze_cfg,
+            freeze_sha256=freeze_sha,
+            state_machine=sm,
+        )
+        run_ids = sched.enqueue_matrix(
+            ["EVAL-10"],
+            arms=[Arm.G2_SINGLE_WITH_CLOUD, Arm.G4_MULTI_WITH_CLOUD],
+            run_prefix="adv10aux",
+        )
+        sched.run_all_queued()
+
+        evaluator = IndependentEvaluator(
+            db=self.db,
+            sync_backup=self.sync,
+            backend=LocalSubprocessBackend(),
+            snapshots_dir=self.snaps,
+        )
+        for rid in run_ids:
+            evaluator.evaluate_run(rid)
+
+        report = compute_split_report(self.db, "evaluation", freeze_sha256=freeze_sha)
+        g2_rep = report["arms"][Arm.G2_SINGLE_WITH_CLOUD.value]
+        g4_rep = report["arms"][Arm.G4_MULTI_WITH_CLOUD.value]
+
+        # Primary run-level metric matches across G2 and G4: denominator 0 -> None (not 0.0).
+        for rep in (g2_rep, g4_rep):
+            self.assertEqual(rep["lost_solution_run_count"], 0)
+            self.assertEqual(rep["lost_solution_run_denominator"], 0)
+            self.assertIsNone(rep["lost_solution_run_rate"])
+            self.assertIsNone(rep["fnr_run"])
+
+        # Auxiliary metrics for G2 (1 BLOCKED_EXTERNAL run, 1 ABORTED_OPERATIONAL G1-pass cand, unevaluated).
+        g2_aux = g2_rep["auxiliary_metrics"]
+        self.assertEqual(g2_aux["operational_failure_run_count"], 1)
+        self.assertEqual(
+            g2_aux["operational_failure_breakdown"][AgentVerdict.BLOCKED_EXTERNAL.value], 1
+        )
+        self.assertEqual(g2_aux["gate1_passed_candidate_count"], 1)
+        self.assertEqual(g2_aux["evaluated_candidate_count"], 0)
+        self.assertEqual(g2_aux["unevaluated_candidate_count"], 1)
+        self.assertEqual(g2_aux["known_pass_candidate_count"], 0)
+        self.assertEqual(g2_aux["independent_pass_rate_planned"], 0.0)
+        self.assertEqual(g2_aux["independent_pass_rate_completed"], 0.0)
+        self.assertEqual(g2_aux["operational_failure_rate_planned"], round(1 / 6, 4))
+        self.assertEqual(g2_aux["operational_failure_rate_completed"], 1.0)
+        self.assertEqual(g2_aux["lost_solution_run_count_all_completed"], 0)
+        self.assertEqual(g2_aux["lost_solution_run_rate_all_completed"], 0.0)
+
+        # Auxiliary metrics for G4 (1 BLOCKED_EXTERNAL run, 2 G1-pass cands: 1 evaluated PASS + 1 unevaluated).
+        # Legacy all-completed sensitivity reproduces the pre-SR-23 value (1 / 1 = 1.0).
+        g4_aux = g4_rep["auxiliary_metrics"]
+        self.assertEqual(g4_aux["operational_failure_run_count"], 1)
+        self.assertEqual(
+            g4_aux["operational_failure_breakdown"][AgentVerdict.BLOCKED_EXTERNAL.value], 1
+        )
+        self.assertEqual(g4_aux["gate1_passed_candidate_count"], 2)
+        self.assertEqual(g4_aux["evaluated_candidate_count"], 1)
+        self.assertEqual(g4_aux["unevaluated_candidate_count"], 1)
+        self.assertEqual(g4_aux["known_pass_candidate_count"], 1)
+        self.assertEqual(g4_aux["independent_pass_rate_planned"], 0.0)
+        self.assertEqual(g4_aux["independent_pass_rate_completed"], 0.0)
+        self.assertEqual(g4_aux["operational_failure_rate_planned"], round(1 / 6, 4))
+        self.assertEqual(g4_aux["operational_failure_rate_completed"], 1.0)
+        self.assertEqual(g4_aux["lost_solution_run_count_all_completed"], 1)
+        self.assertEqual(g4_aux["lost_solution_run_rate_all_completed"], 1.0)
+
+        # Metric definitions record conditional primary semantics and auxiliary definitions.
+        defs = report["metric_definitions"]
+        self.assertIn("auxiliary_metrics", defs)
+        self.assertIn("lost_solution_run_rate_all_completed", defs)
+        self.assertIn("MUST NOT be claimed", defs["lost_solution_run_rate"])
+
+        # Markdown renders primary denominator (0/0 -> N/A) and auxiliary metrics section with legacy values.
+        md = render_markdown_report(report)
+        self.assertIn("N/A (0/0)", md)
+        self.assertIn("## Auxiliary Metrics", md)
+        self.assertIn("Legacy All-Completed Lost-Solution Rate", md)
+        self.assertIn("100.0% (1/1)", md)
+        self.assertIn("0.0% (0/1)", md)
+        self.assertIn("do NOT claim arm superiority", md)
+
+    def test_run_level_option_a_exhausted_keeps_candidate_fn_and_excludes_from_primary_run_metric(
+        self,
+    ) -> None:
+        """SR-23 Option (a) + CG-06: EXHAUSTED quality-rejected PASS counts in candidate FN and legacy base, excluded from primary run metric."""
+        self.db.upsert_task(
+            TaskRecord(
+                task_id="EVAL-11",
+                split="evaluation",
+                snapshot_sha="b" * 40,
+                difficulty="M",
+                difficulty_weight=3,
+                spec_path=str(self.spec_path),
+                gate1_profile_path=str(self.profile_path),
+                hidden_eval_dir=str(self.hidden_dir),
+            )
+        )
+        freeze_sha = "8" * 64
+
+        # G2: 1 EXHAUSTED run (with REJECTED_BY_GATE2 PASS candidate) + 1 CLAIMED_VERIFIED PASS run.
+        self.db.create_run(
+            RunRecord(
+                run_id="run-sr23-g2-exhausted",
+                experiment_freeze_sha256=freeze_sha,
+                task_id="EVAL-10",
+                arm=Arm.G2_SINGLE_WITH_CLOUD.value,
+                state=RunState.EVALUATED.value,
+                agent_verdict=AgentVerdict.EXHAUSTED.value,
+                selected_candidate_id=None,
+            )
+        )
+        self.db.insert_candidate(
+            CandidateRecord(
+                candidate_id="cand-sr23-g2-rej",
+                run_id="run-sr23-g2-exhausted",
+                iteration_no=1,
+                worker_slot="qwen4-slot-1",
+                patch_path="patches/cand-sr23-g2-rej.patch",
+                patch_sha256="a" * 64,
+                gate1_passed=1,
+                gate1_duration_sec=1.0,
+                gate1_peak_rss_mib=64.0,
+                gate2_decision=Gate2Decision.REQUEST_CHANGES.value,
+                disposition=CandidateDisposition.REJECTED_BY_GATE2.value,
+                rejection_reason="Gate 2 requested changes",
+                created_at=utc_now_iso(),
+            )
+        )
+        self.db.insert_independent_evaluation(
+            IndependentEvaluationRecord(
+                candidate_id="cand-sr23-g2-rej",
+                run_id="run-sr23-g2-exhausted",
+                evaluated_patch_sha256="a" * 64,
+                hidden_tests_passed=1,
+                ci_full_harness_passed=1,
+                spec_coverage_score=None,
+                minimality_score=None,
+                root_cause_score=None,
+                independent_verdict="PASS",
+                evaluator_log_path="audit/eval_cand-sr23-g2-rej.log",
+                evaluated_at=utc_now_iso(),
+            )
+        )
+
+        self.db.create_run(
+            RunRecord(
+                run_id="run-sr23-g2-ok",
+                experiment_freeze_sha256=freeze_sha,
+                task_id="EVAL-11",
+                arm=Arm.G2_SINGLE_WITH_CLOUD.value,
+                state=RunState.EVALUATED.value,
+                agent_verdict=AgentVerdict.CLAIMED_VERIFIED.value,
+                selected_candidate_id="cand-sr23-g2-ok",
+            )
+        )
+        self.db.insert_candidate(
+            CandidateRecord(
+                candidate_id="cand-sr23-g2-ok",
+                run_id="run-sr23-g2-ok",
+                iteration_no=1,
+                worker_slot="qwen4-slot-1",
+                patch_path="patches/cand-sr23-g2-ok.patch",
+                patch_sha256="b" * 64,
+                gate1_passed=1,
+                gate1_duration_sec=1.0,
+                gate1_peak_rss_mib=64.0,
+                gate2_decision=Gate2Decision.APPROVED.value,
+                disposition=CandidateDisposition.SELECTED_FINAL.value,
+                rejection_reason=None,
+                created_at=utc_now_iso(),
+            )
+        )
+        self.db.insert_independent_evaluation(
+            IndependentEvaluationRecord(
+                candidate_id="cand-sr23-g2-ok",
+                run_id="run-sr23-g2-ok",
+                evaluated_patch_sha256="b" * 64,
+                hidden_tests_passed=1,
+                ci_full_harness_passed=1,
+                spec_coverage_score=3,
+                minimality_score=3,
+                root_cause_score=3,
+                independent_verdict="PASS",
+                evaluator_log_path="audit/eval_cand-sr23-g2-ok.log",
+                evaluated_at=utc_now_iso(),
+            )
+        )
+
+        # G4: only 1 EXHAUSTED run with REJECTED_BY_GATE2 PASS -> denominator 0 -> primary None.
+        self.db.create_run(
+            RunRecord(
+                run_id="run-sr23-g4-exhausted",
+                experiment_freeze_sha256=freeze_sha,
+                task_id="EVAL-10",
+                arm=Arm.G4_MULTI_WITH_CLOUD.value,
+                state=RunState.EVALUATED.value,
+                agent_verdict=AgentVerdict.EXHAUSTED.value,
+                selected_candidate_id=None,
+            )
+        )
+        self.db.insert_candidate(
+            CandidateRecord(
+                candidate_id="cand-sr23-g4-rej",
+                run_id="run-sr23-g4-exhausted",
+                iteration_no=1,
+                worker_slot="qwen4-slot-1",
+                patch_path="patches/cand-sr23-g4-rej.patch",
+                patch_sha256="c" * 64,
+                gate1_passed=1,
+                gate1_duration_sec=1.0,
+                gate1_peak_rss_mib=64.0,
+                gate2_decision=Gate2Decision.REQUEST_CHANGES.value,
+                disposition=CandidateDisposition.REJECTED_BY_GATE2.value,
+                rejection_reason="Gate 2 requested changes",
+                created_at=utc_now_iso(),
+            )
+        )
+        self.db.insert_independent_evaluation(
+            IndependentEvaluationRecord(
+                candidate_id="cand-sr23-g4-rej",
+                run_id="run-sr23-g4-exhausted",
+                evaluated_patch_sha256="c" * 64,
+                hidden_tests_passed=1,
+                ci_full_harness_passed=1,
+                spec_coverage_score=None,
+                minimality_score=None,
+                root_cause_score=None,
+                independent_verdict="PASS",
+                evaluator_log_path="audit/eval_cand-sr23-g4-rej.log",
+                evaluated_at=utc_now_iso(),
+            )
+        )
+
+        report = compute_split_report(self.db, "evaluation", freeze_sha256=freeze_sha)
+        g2 = report["arms"][Arm.G2_SINGLE_WITH_CLOUD.value]
+        g4 = report["arms"][Arm.G4_MULTI_WITH_CLOUD.value]
+
+        # Candidate-level FN is unchanged (CG-06): REJECTED_BY_GATE2 PASS in EXHAUSTED run is counted.
+        self.assertEqual(g2["fn_candidate_count"], 1)
+        self.assertEqual(g2["excessive_rejection_rate_candidate"], 1.0)
+        self.assertEqual(g4["fn_candidate_count"], 1)
+        self.assertEqual(g4["excessive_rejection_rate_candidate"], 1.0)
+
+        # G2 primary run-level metric excludes EXHAUSTED from numerator & denominator: 0 / (2 - 1) = 0.0.
+        self.assertEqual(g2["completed_runs"], 2)
+        self.assertEqual(g2["lost_solution_run_count"], 0)
+        self.assertEqual(g2["lost_solution_run_denominator"], 1)
+        self.assertEqual(g2["lost_solution_run_rate"], 0.0)
+        self.assertEqual(g2["fnr_run"], 0.0)
+
+        # G2 auxiliary metrics preserve EXHAUSTED in legacy all-completed sensitivity: 1 / 2 = 0.5.
+        g2_aux = g2["auxiliary_metrics"]
+        self.assertEqual(g2_aux["operational_failure_run_count"], 1)
+        self.assertEqual(g2_aux["operational_failure_breakdown"][AgentVerdict.EXHAUSTED.value], 1)
+        self.assertEqual(g2_aux["gate1_passed_candidate_count"], 2)
+        self.assertEqual(g2_aux["evaluated_candidate_count"], 2)
+        self.assertEqual(g2_aux["unevaluated_candidate_count"], 0)
+        self.assertEqual(g2_aux["known_pass_candidate_count"], 2)
+        self.assertEqual(g2_aux["independent_pass_rate_planned"], round(1 / 6, 4))
+        self.assertEqual(g2_aux["independent_pass_rate_completed"], 0.5)
+        self.assertEqual(g2_aux["operational_failure_rate_planned"], round(1 / 6, 4))
+        self.assertEqual(g2_aux["operational_failure_rate_completed"], 0.5)
+        self.assertEqual(g2_aux["lost_solution_run_count_all_completed"], 1)
+        self.assertEqual(g2_aux["lost_solution_run_rate_all_completed"], 0.5)
+
+        # G4 has denominator 0 -> primary rate is None (distinct from 0.0), legacy sensitivity is 1/1 = 1.0.
+        self.assertEqual(g4["completed_runs"], 1)
+        self.assertEqual(g4["lost_solution_run_count"], 0)
+        self.assertEqual(g4["lost_solution_run_denominator"], 0)
+        self.assertIsNone(g4["lost_solution_run_rate"])
+        self.assertIsNone(g4["fnr_run"])
+        self.assertEqual(g4["auxiliary_metrics"]["lost_solution_run_count_all_completed"], 1)
+        self.assertEqual(g4["auxiliary_metrics"]["lost_solution_run_rate_all_completed"], 1.0)
 
 
 if __name__ == "__main__":
