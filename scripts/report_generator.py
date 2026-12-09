@@ -60,13 +60,35 @@ METRIC_DEFINITIONS: dict[str, str] = {
         "tracked separately in evaluation coverage. Distinct from classical FNR."
     ),
     "lost_solution_run_rate": (
-        "失われた解ラン率 (Lost-Solution Run Rate) = completed runs that had an independently "
-        "PASSing eligible rejected candidate (REJECTED_BY_GATE2 or DISCARDED_BY_SELECTOR, "
-        "regardless of run verdict; excluding ABORTED_OPERATIONAL per SR-19) AND did NOT achieve "
-        "an independent PASS on their final selected candidate (either no selection or final "
-        "selected candidate independently FAILed) / completed runs. Operational-failure runs and "
-        "ABORTED_OPERATIONAL candidates are additionally summarized in independent, additive "
-        "operational_failure_* fields without altering quality FN counts (SR-19)."
+        "失われた解ラン率 (Lost-Solution Run Rate, conditional primary metric per SR-23) = "
+        "non-operational-failure completed runs that had an independently PASSing eligible "
+        "rejected candidate (REJECTED_BY_GATE2 or DISCARDED_BY_SELECTOR; excluding "
+        "ABORTED_OPERATIONAL per SR-19) AND did NOT achieve an independent PASS on their final "
+        "selected candidate (either no selection or final selected candidate independently FAILed) "
+        "/ lost_solution_run_denominator (completed_runs - operational_failure_count). "
+        "Operational-failure runs (EXHAUSTED, TIMEOUT, RESOURCE_ABORTED, BLOCKED_EXTERNAL) are "
+        "excluded from both numerator and denominator; when the denominator is 0 the rate is "
+        "None (N/A in Markdown, never 0.0). Because this primary metric is conditional on "
+        "non-operational-failure runs, arm superiority MUST NOT be claimed from this metric alone "
+        "and must be interpreted together with auxiliary_metrics. Candidate-level quality FN "
+        "(excessive_rejection_rate_candidate) remains unchanged per CG-06."
+    ),
+    "auxiliary_metrics": (
+        "補助指標 (Auxiliary Metrics, per-arm dict per SR-23) reported alongside the conditional "
+        "primary metric: operational_failure_run_count, operational_failure_breakdown, "
+        "gate1_passed_candidate_count, evaluated_candidate_count, unevaluated_candidate_count, "
+        "known_pass_candidate_count, independent_pass_rate_planned, "
+        "independent_pass_rate_completed, operational_failure_rate_planned, "
+        "operational_failure_rate_completed, and legacy all-completed sensitivity values "
+        "(lost_solution_run_count_all_completed, lost_solution_run_rate_all_completed)."
+    ),
+    "lost_solution_run_rate_all_completed": (
+        "旧ベース失われた解ラン率 (Legacy All-Completed Lost-Solution Run Rate, sensitivity "
+        "auxiliary metric per SR-23) = all completed runs (including operational-failure runs "
+        "such as EXHAUSTED) that had an independently PASSing eligible rejected candidate and "
+        "did NOT achieve an independent PASS on their final selected candidate / completed runs. "
+        "Reported separately in auxiliary_metrics and distinct from the primary conditional "
+        "lost_solution_run_rate."
     ),
     "slot_request_sec_total": (
         "スロット秒 (Slot-Seconds; stored in gpu_occupancy_sec) = sum of per-slot inference "
@@ -186,10 +208,16 @@ def compute_split_report(
         evaluated_rejected_count = 0
         unevaluated_rejected_count = 0
         lost_solution_run_count = 0
+        lost_solution_run_count_all_completed = 0
         op_failure_candidate_count = 0
         op_failure_aborted_candidate_count = 0
         op_failure_evaluated_pass_candidate_count = 0
         op_failure_lost_solution_run_count = 0
+
+        gate1_passed_candidate_count = 0
+        evaluated_candidate_count = 0
+        unevaluated_candidate_count = 0
+        known_pass_candidate_count = 0
 
         wall_sum = 0.0
         slot_sec_sum = 0.0
@@ -263,28 +291,36 @@ def compute_split_report(
                 weighted_value_sum += task.difficulty_weight * rubric_sum
                 rubric_scored_runs += 1
 
-            # G1, G2 & SR-19: Apply a uniform candidate-disposition rule across G2/G4.
-            # Quality-rejected dispositions (REJECTED_BY_GATE2, DISCARDED_BY_SELECTOR) are always
-            # counted in quality FN metrics regardless of run verdict, whereas ABORTED_OPERATIONAL
-            # candidates are excluded from quality FN. Operational-failure runs and
-            # ABORTED_OPERATIONAL candidates are additionally summarized in independent, additive
-            # operational_failure_* fields without altering quality FN counts.
+            # G1, G2, SR-19 & SR-23:
+            # - Candidate-level quality FN applies a uniform disposition rule across all arms
+            #   regardless of run verdict (CG-06), excluding ABORTED_OPERATIONAL (SR-19).
+            # - Run-level primary lost_solution_run_rate excludes operational-failure runs from
+            #   both numerator and denominator (SR-23 Option (a)), while preserving the legacy
+            #   all-completed rule in auxiliary_metrics as a sensitivity metric.
             is_op_failure_run = run.agent_verdict in OPERATIONAL_FAILURE_VERDICTS
             run_cands = db.list_candidates_for_run(run.run_id)
             run_had_passing_rejected = False
             run_had_op_failure_passing = False
             for c in run_cands:
+                cev = evals_by_cand.get(c.candidate_id)
+                if c.gate1_passed == 1:
+                    gate1_passed_candidate_count += 1
+                if cev is not None and cev.independent_verdict in ("PASS", "FAIL"):
+                    evaluated_candidate_count += 1
+                    if cev.independent_verdict == "PASS":
+                        known_pass_candidate_count += 1
+                else:
+                    unevaluated_candidate_count += 1
+
                 if c.disposition == CandidateDisposition.ABORTED_OPERATIONAL.value:
                     op_failure_aborted_candidate_count += 1
                 if is_op_failure_run and c.gate1_passed == 1:
                     op_failure_candidate_count += 1
-                    cev = evals_by_cand.get(c.candidate_id)
                     if cev is not None and cev.independent_verdict == "PASS":
                         op_failure_evaluated_pass_candidate_count += 1
                         run_had_op_failure_passing = True
                 if c.gate1_passed == 1 and c.disposition in FN_ELIGIBLE_DISPOSITIONS:
                     rejected_gate1_passed_total += 1
-                    cev = evals_by_cand.get(c.candidate_id)
                     if cev is not None and cev.independent_verdict in ("PASS", "FAIL"):
                         evaluated_rejected_count += 1
                         if cev.independent_verdict == "PASS":
@@ -298,7 +334,9 @@ def compute_split_report(
 
             final_confirmed_non_pass = (run.selected_candidate_id is None) or sel_failed
             if run_had_passing_rejected and final_confirmed_non_pass:
-                lost_solution_run_count += 1
+                lost_solution_run_count_all_completed += 1
+                if not is_op_failure_run:
+                    lost_solution_run_count += 1
 
         local_pt_summary = _summarize_optional_int(local_pt_values)
         local_ct_summary = _summarize_optional_int(local_ct_values)
@@ -308,6 +346,9 @@ def compute_split_report(
         else:
             cloud_pt_summary = _summarize_optional_int([], not_applicable_count=len(arm_runs))
             cloud_ct_summary = _summarize_optional_int([], not_applicable_count=len(arm_runs))
+
+        op_failure_run_count = len(arm_op_failure_runs)
+        lost_solution_run_denominator = total_runs - op_failure_run_count
 
         false_acceptance_rate = (
             round(fp_count / evaluated_accepted_count, 4)
@@ -320,9 +361,28 @@ def compute_split_report(
             else None
         )
         lost_solution_run_rate = (
-            round(lost_solution_run_count / total_runs, 4)
+            round(lost_solution_run_count / lost_solution_run_denominator, 4)
+            if lost_solution_run_denominator > 0
+            else None
+        )
+        lost_solution_run_rate_all_completed = (
+            round(lost_solution_run_count_all_completed / total_runs, 4)
             if total_runs > 0
             else None
+        )
+        independent_pass_rate_planned = (
+            round(independent_passes / planned_per_arm, 4) if planned_per_arm else 0.0
+        )
+        independent_pass_rate_completed = (
+            round(independent_passes / total_runs, 4) if total_runs else None
+        )
+        operational_failure_rate_planned = (
+            round(op_failure_run_count / planned_per_arm, 4)
+            if planned_per_arm > 0
+            else None
+        )
+        operational_failure_rate_completed = (
+            round(op_failure_run_count / total_runs, 4) if total_runs > 0 else None
         )
 
         arms_summary[arm.value] = {
@@ -333,19 +393,15 @@ def compute_split_report(
             "missing_run_count": missing_run_count,
             "incomplete_run_count": arm_incomplete_count,
             "freeze_hash_mismatch_count": arm_mismatch_count,
-            "operational_failure_count": len(arm_op_failure_runs),
+            "operational_failure_count": op_failure_run_count,
             "operational_failure_breakdown": op_failure_breakdown,
             "operational_failure_candidate_count": op_failure_candidate_count,
             "operational_failure_aborted_candidate_count": op_failure_aborted_candidate_count,
             "operational_failure_evaluated_pass_candidate_count": op_failure_evaluated_pass_candidate_count,
             "operational_failure_lost_solution_run_count": op_failure_lost_solution_run_count,
             "independent_pass_count": independent_passes,
-            "independent_pass_rate": round(independent_passes / planned_per_arm, 4)
-            if planned_per_arm
-            else 0.0,
-            "independent_pass_rate_completed": round(independent_passes / total_runs, 4)
-            if total_runs
-            else None,
+            "independent_pass_rate": independent_pass_rate_planned,
+            "independent_pass_rate_completed": independent_pass_rate_completed,
             "weighted_value_total": weighted_value_sum if rubric_scored_runs > 0 else None,
             "weighted_value_mean": round(weighted_value_sum / rubric_scored_runs, 4)
             if rubric_scored_runs > 0
@@ -381,9 +437,24 @@ def compute_split_report(
             "fn_candidate_count": fn_candidate_count,
             "fnr_candidate": excessive_rejection_rate,
             "lost_solution_run_count": lost_solution_run_count,
+            "lost_solution_run_denominator": lost_solution_run_denominator,
             "lost_solution_run_rate": lost_solution_run_rate,
             "fn_run_count": lost_solution_run_count,
             "fnr_run": lost_solution_run_rate,
+            "auxiliary_metrics": {
+                "operational_failure_run_count": op_failure_run_count,
+                "operational_failure_breakdown": dict(op_failure_breakdown),
+                "gate1_passed_candidate_count": gate1_passed_candidate_count,
+                "evaluated_candidate_count": evaluated_candidate_count,
+                "unevaluated_candidate_count": unevaluated_candidate_count,
+                "known_pass_candidate_count": known_pass_candidate_count,
+                "independent_pass_rate_planned": independent_pass_rate_planned,
+                "independent_pass_rate_completed": independent_pass_rate_completed,
+                "operational_failure_rate_planned": operational_failure_rate_planned,
+                "operational_failure_rate_completed": operational_failure_rate_completed,
+                "lost_solution_run_count_all_completed": lost_solution_run_count_all_completed,
+                "lost_solution_run_rate_all_completed": lost_solution_run_rate_all_completed,
+            },
             "verdict_breakdown": verdict_counts,
             "resources": {
                 "wall_time_sec_total": round(wall_sum, 4),
@@ -466,7 +537,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         "",
         "- **False Acceptance Rate (誤受理率)**: independent FAIL / independently evaluated accepted (`CLAIMED_VERIFIED`); distinct from classical FPR. Unevaluated candidates are excluded from numerator/denominator and shown in Eval Coverage.",
         "- **Excessive Rejection Rate (過剰棄却率)**: independent PASS / independently evaluated eligible rejected candidates; distinct from classical FNR. Unevaluated candidates are excluded from numerator/denominator.",
-        "- **Lost-Solution Run Rate (失われた解ラン率)**: completed runs with an independent-PASS rejected candidate whose final selected candidate did NOT independently PASS.",
+        "- **Lost-Solution Run Rate (失われた解ラン率, conditional primary metric per SR-23)**: non-operational-failure completed runs with an independent-PASS eligible rejected candidate whose final selected candidate did NOT independently PASS / `lost_solution_run_denominator` (`completed_runs - operational_failure_count`). Operational-failure runs are excluded from both numerator and denominator; denominator 0 is `N/A` (never `0.0`). Do NOT claim arm superiority from this conditional primary metric alone—interpret together with the Auxiliary Metrics section below.",
         "",
         "| Arm | Completed / Planned | Independent Pass Rate (vs Planned) | Weighted Value (scored/denom, missing) | False Acceptance Rate (誤受理率) | Excessive Rejection Rate (過剰棄却率) | Lost-Solution Run Rate (失われた解ラン率) | Eval Coverage (Accepted / Rejected) |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -487,7 +558,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         )
         lsr_cell = (
             f"{_fmt_rate(data['lost_solution_run_rate'])} "
-            f"({data['lost_solution_run_count']}/{data['completed_runs']})"
+            f"({data['lost_solution_run_count']}/{data['lost_solution_run_denominator']})"
         )
         cov_cell = (
             f"{_fmt_rate(data['accepted_evaluation_coverage'])} "
@@ -517,6 +588,47 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"| `{arm_name}` | {data['missing_run_count']} | {data['incomplete_run_count']} | "
             f"{data['freeze_hash_mismatch_count']} | {data['operational_failure_count']} | "
             f"{data['operational_failure_aborted_candidate_count']}/{data['operational_failure_candidate_count']} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Auxiliary Metrics (Operational & Legacy-Base Sensitivity, SR-23)",
+            "",
+            "- **Interpretation Note**: `Lost-Solution Run Rate` in the primary table above is a conditional metric excluding operational-failure runs; do NOT claim arm superiority from that conditional primary metric alone. Review operational-failure rates, candidate evaluation counts, and the legacy all-completed sensitivity rate below alongside it.",
+            "- **Legacy All-Completed Lost-Solution Rate (`lost_solution_run_rate_all_completed`)**: sensitivity indicator using the pre-SR-23 rule (all completed runs as denominator, including operational-failure runs such as `EXHAUSTED` in numerator and denominator); distinct from the conditional primary metric.",
+            "",
+            "| Arm | Op-Failure Runs (Rate Planned / Completed) | Op-Failure Breakdown | Gate1-Passed Cands | Eval / Uneval Cands (Known PASS) | Independent Pass Rate (Planned / Completed) | Legacy All-Completed Lost-Solution Rate (Sensitivity) |",
+            "| :--- | :---: | :--- | :---: | :---: | :---: | :---: |",
+        ]
+    )
+    for arm_name, data in report["arms"].items():
+        aux = data["auxiliary_metrics"]
+        breakdown_parts = [
+            f"{k}={v}" for k, v in aux["operational_failure_breakdown"].items() if v > 0
+        ]
+        breakdown_str = ", ".join(breakdown_parts) if breakdown_parts else "none"
+        op_rate_cell = (
+            f"{aux['operational_failure_run_count']} "
+            f"({_fmt_rate(aux['operational_failure_rate_planned'])} / "
+            f"{_fmt_rate(aux['operational_failure_rate_completed'])})"
+        )
+        cand_eval_cell = (
+            f"{aux['evaluated_candidate_count']}/{aux['unevaluated_candidate_count']} "
+            f"(PASS={aux['known_pass_candidate_count']})"
+        )
+        pass_rate_cell = (
+            f"{_fmt_rate(aux['independent_pass_rate_planned'])} / "
+            f"{_fmt_rate(aux['independent_pass_rate_completed'])}"
+        )
+        legacy_lsr_cell = (
+            f"{_fmt_rate(aux['lost_solution_run_rate_all_completed'])} "
+            f"({aux['lost_solution_run_count_all_completed']}/{data['completed_runs']})"
+        )
+        lines.append(
+            f"| `{arm_name}` | {op_rate_cell} | {breakdown_str} | "
+            f"{aux['gate1_passed_candidate_count']} | {cand_eval_cell} | "
+            f"{pass_rate_cell} | {legacy_lsr_cell} |"
         )
 
     lines.extend(
