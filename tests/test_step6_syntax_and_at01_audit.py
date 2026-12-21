@@ -199,11 +199,30 @@ class TestStep6SyntaxAndAT01Audit(unittest.TestCase):
             parsed = yaml.safe_load(yf.read_text(encoding="utf-8"))
             self.assertIsInstance(parsed, dict, f"Invalid YAML mapping: {yf}")
 
-        # 3. All JSON files parse cleanly (if any)
-        for jf in REPO_ROOT.rglob("*.json"):
-            if ".git" in jf.parts:
-                continue
-            json.loads(jf.read_text(encoding="utf-8"))
+        # 3. All tracked JSON files parse cleanly (if any).
+        # Untracked JSON (e.g. an in-progress tool output created by shell
+        # redirection) is deliberately out of scope: scanning it made this
+        # test fail with JSONDecodeError depending on unrelated writers.
+        json_files = None
+        try:
+            res = subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "ls-files", "-z", "--", "*.json"],
+                capture_output=True, timeout=30,
+            )
+            if res.returncode == 0:
+                json_files = [
+                    REPO_ROOT / name.decode("utf-8")
+                    for name in res.stdout.split(b"\x00") if name
+                ]
+        except (OSError, subprocess.SubprocessError):
+            json_files = None
+        if json_files is None:
+            # Not a git work tree (e.g. an exported archive): fall back to
+            # the shipped config tree only, never the whole directory.
+            json_files = list((REPO_ROOT / "config").rglob("*.json"))
+        for jf in json_files:
+            if jf.is_file():
+                json.loads(jf.read_text(encoding="utf-8"))
 
         # 4. All shell scripts pass `bash -n`
         sh_files = list((REPO_ROOT / "scripts").glob("*.sh"))
