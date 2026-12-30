@@ -236,7 +236,7 @@
 * **同種箇所の走査結果（一般化走査：disposition の暫定値が異常終了・中断・再開境界で残る同種箇所）**：
   * 本番コードの `insert_candidate` は `orchestrator/state_machine.py` の 2 か所のみ。通過候補の暫定値は群依存（`PENDING_GATE2`／`SELECTED_FINAL`）、失敗候補は `REJECTED_BY_GATE1` で最初から最終値であり非該当。
   * 暫定値は上記 2 値のみであり、`PENDING_GATE2` は既存で被覆済み（`_finalize` → `ABORTED_OPERATIONAL`、`QUEUED` 戻し → `SUPERSEDED`、再接続時の旧候補 → `SUPERSEDED`）。残存漏れは `SELECTED_FINAL` の経路 (a)・(b) のみであり、R1・R2 で被覆した。
-  * `SELECTED_FINAL` への他の遷移はすべて選択確定時点のもの（Gate 2 `APPROVED` の通常経路・再開経路、非クラウド群の選択確定経路）であり、いずれも直後に `selected_candidate` 付きで `_finalize` へ進むため R1 の正規化対象外となることを確認した。
+  * `SELECTED_FINAL` への他の遷移はすべて選択確定時点のもの（Gate 2 `APPROVED` の通常経路・再開経路、非クラウド群の選択確定経路）であり、いずれも直後に `selected_candidate` 付きで `_finalize` へ進むため R1 の正規化対象外となることを確認した。なおこの「直後に _finalize」は正常系の記述であり、Gate 2 `APPROVED` で `SELECTED_FINAL` 化した直後・`_finalize` 到達前の狭いクラッシュ窓では、当該候補は即時には正規化されない。再開時は外部操作の有無等により再接続／`REFINING`／`QUEUED` 戻し（R2）のいずれかに入り、再開から完了境界までの通し実走（TIMEOUT／BLOCKED_EXTERNAL／別候補選択による成功完了）で未選択 `SELECTED_FINAL` が残らないことを合成DB状態で確認した（2026-12-27〜28、2026-12-21 敵対レビュー指摘、軽微・スコープ外）。
   * Gate 2 待ち中の候補は `gate2_decision` のみが更新され disposition は `PENDING_GATE2` のまま（`cloud_review_client.py` の `STALE_HASH` 等）であり、新たな暫定 disposition は生じない。
   * 評価側（`orchestrator/evaluator.py` の `EVALUABLE_DISPOSITIONS` と盲検シート出力）および集計側（`scripts/report_generator.py`）は正規化後の disposition を読む下流であり、本修正では変更しない（R1／R2 による入力側の正規化のみで G3／G4 が一致する）。
 * **留意点**：スキーマ変更・新規 disposition 値・新規評価規則・verdict 決定規則の変更・挿入時 disposition の付け方の変更は一切行っていない。
